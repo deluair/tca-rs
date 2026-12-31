@@ -1,0 +1,152 @@
+{
+  "host": {
+    "os": "Darwin 27.3.0",
+    "arch": "arm64",
+    "cpu": "Apple M5 Max",
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "python": "3.12.14",
+    "numpy": "2.5.3"
+  },
+  "iterations": 9,
+  "workloads": {
+    "perold_blotter_tca": {
+      "rust_median_ms": 6.0515,
+      "c_o3_median_ms": 0.696,
+      "python_numpy_median_ms": 23.2476,
+      "speedup_vs_python": 3.84,
+      "speedup_vs_c_o3": 0.12,
+      "rust_runs_ms": [
+        5.9503,
+        6.1139,
+        5.8806,
+        6.0515,
+        6.1582,
+        6.2318,
+        6.2064,
+        5.9125,
+        5.747
+      ],
+      "c_o3_runs_ms": [
+        0.783,
+        0.733,
+        0.709,
+        0.699,
+        0.696,
+        0.694,
+        0.693,
+        0.693,
+        0.691
+      ],
+      "python_numpy_runs_ms": [
+        22.8798,
+        23.3666,
+        23.2476,
+        23.3015,
+        23.2826,
+        22.998,
+        23.4483,
+        22.843,
+        23.1637
+      ],
+      "checksum_rust": 9.799082037798,
+      "checksum_c_o3": 9.799082037798,
+      "checksum_python_numpy": 9.799082037798309,
+      "rel_err_rust_vs_c": 0.0,
+      "rel_err_rust_vs_python": 3.1542351504294565e-14,
+      "parity_ok": true
+    },
+    "almgren_chriss_frontier": {
+      "rust_median_ms": 12.3777,
+      "c_o3_median_ms": 7.649,
+      "python_numpy_median_ms": 96.0022,
+      "speedup_vs_python": 7.76,
+      "speedup_vs_c_o3": 0.62,
+      "rust_runs_ms": [
+        12.2414,
+        12.0828,
+        12.2565,
+        12.5317,
+        11.966,
+        12.3777,
+        12.4732,
+        12.4625,
+        12.4747
+      ],
+      "c_o3_runs_ms": [
+        7.474,
+        7.514,
+        7.649,
+        7.581,
+        7.754,
+        7.951,
+        7.731,
+        7.745,
+        7.604
+      ],
+      "python_numpy_runs_ms": [
+        96.3043,
+        96.325,
+        95.8724,
+        95.7643,
+        96.4748,
+        95.8103,
+        96.2215,
+        95.8292,
+        96.0022
+      ],
+      "checksum_rust": 12731.83446368,
+      "checksum_c_o3": 12731.83446368,
+      "checksum_python_numpy": 12731.834463679563,
+      "rel_err_rust_vs_c": 0.0,
+      "rel_err_rust_vs_python": 3.4288653225610926e-14,
+      "parity_ok": true
+    },
+    "impact_gatheral_kissell": {
+      "rust_median_ms": 5.8708,
+      "c_o3_median_ms": 20.926,
+      "python_numpy_median_ms": 43.9603,
+      "speedup_vs_python": 7.49,
+      "speedup_vs_c_o3": 3.56,
+      "rust_runs_ms": [
+        6.1649,
+        5.8708,
+        5.8555,
+        5.869,
+        5.846,
+        5.8389,
+        5.9459,
+        6.232,
+        6.2487
+      ],
+      "c_o3_runs_ms": [
+        21.547,
+        21.6,
+        21.464,
+        21.203,
+        20.926,
+        20.878,
+        20.799,
+        20.715,
+        20.681
+      ],
+      "python_numpy_runs_ms": [
+        43.2253,
+        42.8038,
+        42.8589,
+        42.9604,
+        45.1472,
+        44.8231,
+        44.53,
+        44.1157,
+        43.9603
+      ],
+      "checksum_rust": 19832.06127601,
+      "checksum_c_o3": 19832.061276,
+      "checksum_python_numpy": 19832.061276014192,
+      "rel_err_rust_vs_c": 5.042745482433873e-13,
+      "rel_err_rust_vs_python": 2.1132203695030273e-13,
+      "parity_ok": true
+    }
+  }
+}

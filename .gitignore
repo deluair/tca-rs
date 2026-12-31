@@ -1,0 +1,24 @@
+# Build & language artifacts
+/target/
+**/__pycache__/
+*.pyc
+*.pyo
+*.o
+*.out
+benchmarks/reference_bin
+
+# Swarm / runner artifacts
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
+*.DONE
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/

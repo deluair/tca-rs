@@ -1,0 +1,20 @@
+[workspace]
+members = [
+    "crates/tca-core",
+    "crates/tca-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Md Deluair Hossen <dulal1986@gmail.com>"]
+repository = "https://github.com/deluair/tca-rs"
+description = "Institutional pre-trade and post-trade Transaction Cost Analysis (TCA), Perold Implementation Shortfall, Almgren-Chriss optimal execution, and nonlinear market impact calibration in Rust."
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false
