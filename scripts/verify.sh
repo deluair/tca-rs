@@ -1,72 +1,53 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
-
-echo "=== [Gate 1/6] Zero GitHub Actions hosted CI check ==="
-if [ -d ".github/workflows" ] && ls .github/workflows/*.y*ml >/dev/null 2>&1; then
-    echo "FAIL: .github/workflows/*.yml detected; all CI must remain 100% local." >&2
+echo "1/6 Repository hygiene"
+shopt -s nullglob
+workflows=(.github/workflows/*.yml .github/workflows/*.yaml)
+if (( ${#workflows[@]} )); then
+    echo "Hosted workflows are prohibited" >&2
     exit 1
 fi
-echo "PASS: No GitHub Actions workflow files present."
+junk=$(git ls-files -- .status .prompt.txt .runner.sh .run.log .events.jsonl .last.md \
+    '*.DONE' 'target/*' '*__pycache__*' '*.log' '*.dta' '.github/workflows/*.y*ml')
+if [[ -n "$junk" ]]; then printf 'Tracked runner artifacts\n%s\n' "$junk" >&2; exit 1; fi
+for path in .status .prompt.txt .runner.sh .run.log .events.jsonl .last.md \
+    tca-rs.SOTA2.DONE target/x __pycache__/x x.log x.dta; do
+    git check-ignore -q "$path"
+done
+git diff --check
+git diff --cached --check
+if grep -rnE 'todo!\(|unimplemented!\(|FIXME|PLACEHOLDER' crates benchmarks/{reference.c,check.py}; then exit 1; fi
 
-echo "=== [Gate 2/6] Zero placeholder / todo / stub check ==="
-if grep -rnE "todo!\(|unimplemented!\(|FIXME|PLACEHOLDER" crates/ benchmarks/reference.c benchmarks/check.py; then
-    echo "FAIL: Placeholder or unimplemented stub found in source." >&2
-    exit 1
-fi
-echo "PASS: Zero placeholders or unimplemented stubs."
-
-echo "=== [Gate 3/6] Release build (-D warnings) + Mach-O / codesign verification ==="
-RUSTFLAGS="-D warnings" cargo build --release
-BIN="$ROOT/target/release/tca"
-test -x "$BIN"
-if [ "$(uname -s)" = "Darwin" ]; then
-    file "$BIN" | grep -q "Mach-O"
-    codesign --force --sign - "$BIN" >/dev/null 2>&1
-    codesign --verify --strict "$BIN"
-    echo "PASS: Release Mach-O binary built and codesigned."
-else
-    echo "PASS: Release binary built."
-fi
-
-echo "=== [Gate 4/6] Full unit & analytical parity test suite ==="
-RUSTFLAGS="-D warnings" cargo test --release
-echo "PASS: All cargo release tests passed."
-
-echo "=== [Gate 5/6] CLI end-to-end smoke checks ==="
-"$BIN" demo >/dev/null
-"$BIN" ac --shares 1000000 --horizon 5 --steps 5 --lambda 1e-6 >/dev/null
-echo "PASS: CLI demo and Almgren-Chriss commands succeeded."
-
-echo "=== [Gate 6/6] Same-host 9-run Rust vs Clang(-O3) vs Python/NumPy parity & benchmarks ==="
-PYTHON_BIN=""
-for candidate in "/Users/ms5/.venv-fleet/bin/python" "$(command -v python3 || true)"; do
-    if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" -c "import numpy" >/dev/null 2>&1; then
-        PYTHON_BIN="$candidate"
+echo "2/6 Local prerequisites and source checks"
+python=""
+for candidate in "${PYTHON_BIN:-}" /tmp/sota-venv/bin/python "$(command -v python3 || true)"; do
+    if [[ -x "$candidate" ]] && "$candidate" -c 'import numpy, scipy, pandas, statsmodels.api' >/dev/null 2>&1; then
+        python="$candidate"
         break
     fi
 done
-if [ -z "$PYTHON_BIN" ]; then
-    echo "FAIL: No Python interpreter with NumPy available for benchmark parity check." >&2
-    exit 1
+if [[ -z "$python" ]]; then echo "Need NumPy, SciPy, pandas and statsmodels" >&2; exit 1; fi
+rustfmt --edition 2024 --check crates/tca-core/src/lib.rs crates/tca-cli/src/main.rs
+cargo clippy --all-targets --locked -- -D warnings
+
+echo "3/6 Native optimized build"
+export RUSTFLAGS="-D warnings -C target-cpu=native"
+cargo build --release --locked
+bin=target/release/tca
+test -x "$bin"
+if [[ "$(uname -s)" == Darwin ]]; then
+    file "$bin" | grep -q Mach-O
+    codesign --verify --strict "$bin"
 fi
 
-"$PYTHON_BIN" "$ROOT/benchmarks/check.py" 9
-rm -f "$ROOT/benchmarks/reference_bin"
+echo "4/6 Analytical and integration checks"
+cargo test --release --locked
+echo "5/6 CLI smoke checks"
+"$bin" demo >/dev/null
+"$bin" ac --shares 1000000 --horizon 5 --steps 5 --lambda 1e-6 >/dev/null
 
-"$PYTHON_BIN" - <<'PY'
-import json
-from pathlib import Path
-data = json.loads(Path("benchmarks/results.json").read_text())
-assert data["iterations"] >= 7, "expected >= 7 benchmark iterations"
-for name, w in data["workloads"].items():
-    assert w["parity_ok"] is True, f"parity failed for {name}"
-    assert w["rust_median_ms"] > 0.0
-    assert w["c_o3_median_ms"] > 0.0
-    assert w["python_numpy_median_ms"] > 0.0
-print("PASS: benchmarks/results.json verified (all 3 workloads parity_ok=True, iterations=%d)." % data["iterations"])
-PY
-
-echo "ALL VERIFICATION GATES PASSED."
+echo "6/6 Empirical inputs, inference and nine same-host kernel runs"
+"$python" benchmarks/check.py 9
+echo "ALL VERIFICATION GATES PASSED"

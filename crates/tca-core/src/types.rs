@@ -5,9 +5,11 @@ use std::fmt;
 /// Sign convention throughout `tca-core`:
 /// - `Buy` carries sign `+1.0`: paying above benchmark is positive cost (adverse slippage).
 /// - `Sell` carries sign `-1.0`: selling below benchmark is positive cost (adverse slippage).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Side {
+    #[serde(alias = "buy", alias = "BUY")]
     Buy,
+    #[serde(alias = "sell", alias = "SELL")]
     Sell,
 }
 
@@ -49,7 +51,7 @@ impl fmt::Display for Side {
 }
 
 /// Parent institutional order metadata and benchmark reference prices.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, PartialEq)]
 pub struct ParentOrder {
     pub order_id: String,
     pub side: Side,
@@ -76,22 +78,35 @@ pub struct ParentOrder {
 impl ParentOrder {
     pub fn validate(&self) -> Result<(), TcaError> {
         if !self.target_qty.is_finite() || self.target_qty <= 0.0 {
-            return Err(TcaError::InvalidInput("target_qty must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "target_qty must be finite and > 0".into(),
+            ));
         }
         if !self.decision_price.is_finite() || self.decision_price <= 0.0 {
-            return Err(TcaError::InvalidInput("decision_price must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "decision_price must be finite and > 0".into(),
+            ));
         }
         if !self.arrival_price.is_finite() || self.arrival_price <= 0.0 {
-            return Err(TcaError::InvalidInput("arrival_price must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "arrival_price must be finite and > 0".into(),
+            ));
         }
         if !self.close_price.is_finite() || self.close_price <= 0.0 {
-            return Err(TcaError::InvalidInput("close_price must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "close_price must be finite and > 0".into(),
+            ));
         }
         if !self.decision_time_s.is_finite()
             || !self.arrival_time_s.is_finite()
             || !self.end_time_s.is_finite()
         {
-            return Err(TcaError::InvalidInput("order timestamps must be finite".into()));
+            return Err(TcaError::InvalidInput(
+                "order timestamps must be finite".into(),
+            ));
+        }
+        if self.decision_time_s > self.arrival_time_s {
+            return Err(TcaError::InvalidInput("decision after arrival".into()));
         }
         if self.end_time_s < self.arrival_time_s {
             return Err(TcaError::InvalidInput(
@@ -109,6 +124,19 @@ impl ParentOrder {
         Ok(())
     }
 
+    pub(crate) fn check_fill(&self, f: &ChildFill, cumulative: f64) -> Result<(), TcaError> {
+        f.validate()?;
+        if !(self.arrival_time_s..=self.end_time_s).contains(&f.timestamp_s) {
+            return Err(TcaError::InvalidInput("fill outside active window".into()));
+        }
+        if !cumulative.is_finite() || cumulative > self.target_qty * (1.0 + 1e-12) {
+            return Err(TcaError::InvalidInput(
+                "fills exceed parent quantity".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Paper notional value at decision price: `target_qty * decision_price`.
     #[inline]
     pub fn decision_notional(&self) -> f64 {
@@ -117,7 +145,7 @@ impl ParentOrder {
 }
 
 /// Individual child execution fill belonging to a parent order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, PartialEq)]
 pub struct ChildFill {
     /// Execution timestamp in seconds.
     pub timestamp_s: f64,
@@ -140,13 +168,19 @@ pub struct ChildFill {
 impl ChildFill {
     pub fn validate(&self) -> Result<(), TcaError> {
         if !self.timestamp_s.is_finite() {
-            return Err(TcaError::InvalidInput("fill timestamp_s must be finite".into()));
+            return Err(TcaError::InvalidInput(
+                "fill timestamp_s must be finite".into(),
+            ));
         }
         if !self.qty.is_finite() || self.qty <= 0.0 {
-            return Err(TcaError::InvalidInput("fill qty must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "fill qty must be finite and > 0".into(),
+            ));
         }
         if !self.price.is_finite() || self.price <= 0.0 {
-            return Err(TcaError::InvalidInput("fill price must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "fill price must be finite and > 0".into(),
+            ));
         }
         if !self.commission.is_finite() || !self.fee.is_finite() {
             return Err(TcaError::InvalidInput(
@@ -168,7 +202,7 @@ impl ChildFill {
 }
 
 /// Market price/volume bar or tick for benchmark calculations and post-trade markouts.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, Copy, PartialEq)]
 pub struct MarketBar {
     /// Timestamp in seconds (monotonically non-decreasing across a series).
     pub timestamp_s: f64,
@@ -183,23 +217,31 @@ pub struct MarketBar {
 impl MarketBar {
     pub fn validate(&self) -> Result<(), TcaError> {
         if !self.timestamp_s.is_finite() {
-            return Err(TcaError::InvalidInput("bar timestamp_s must be finite".into()));
+            return Err(TcaError::InvalidInput(
+                "bar timestamp_s must be finite".into(),
+            ));
         }
         if !self.price.is_finite() || self.price <= 0.0 {
-            return Err(TcaError::InvalidInput("bar price must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "bar price must be finite and > 0".into(),
+            ));
         }
         if !self.volume.is_finite() || self.volume < 0.0 {
-            return Err(TcaError::InvalidInput("bar volume must be finite and >= 0".into()));
+            return Err(TcaError::InvalidInput(
+                "bar volume must be finite and >= 0".into(),
+            ));
         }
         if !self.mid.is_finite() || self.mid <= 0.0 {
-            return Err(TcaError::InvalidInput("bar mid must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "bar mid must be finite and > 0".into(),
+            ));
         }
         Ok(())
     }
 }
 
 /// Unified error type for `tca-core`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, PartialEq)]
 pub enum TcaError {
     InvalidInput(String),
     NumericalError(String),

@@ -15,7 +15,7 @@
 //!   - Paper P&L at close: `s * X * (P_end - P_0)`
 //!   - Actual P&L at close: `s * Q * (P_end - P_bar) - C_exp`
 //!   - Total IS = Paper P&L - Actual P&L
-//!              = `s * Q * (P_bar - P_0) + s * (X - Q) * (P_end - P_0) + C_exp`
+//!     = `s * Q * (P_bar - P_0) + s * (X - Q) * (P_end - P_0) + C_exp`
 //!   - Delay Cost         = `s * Q * (P_arr - P_0)`
 //!   - Execution Cost     = `s * Q * (P_bar - P_arr)`
 //!   - Opportunity Cost   = `s * (X - Q) * (P_end - P_0)`
@@ -28,12 +28,12 @@
 //!   2. Full-Order Delay vs. Arrival-Based Opportunity Cost:
 //!      - Full-Order Delay = `s * X * (P_arr - P_0)`
 //!      - Arrival Opportunity = `s * (X - Q) * (P_end - P_arr)`
-//!      satisfying `Full-Order Delay + Arrival Opportunity == Delay Cost + Opportunity Cost`.
+//!        satisfying `Full-Order Delay + Arrival Opportunity == Delay Cost + Opportunity Cost`.
 
 use crate::types::{ChildFill, ParentOrder, Side, TcaError};
 
 /// Complete Perold (1988) Implementation Shortfall attribution for a single parent order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
 pub struct ImplementationShortfall {
     pub order_id: String,
     pub side: Side,
@@ -107,7 +107,7 @@ pub fn compute_implementation_shortfall(
     let mut impact_drift = 0.0_f64;
 
     for fill in fills {
-        fill.validate()?;
+        order.check_fill(fill, q + fill.qty)?;
         q += fill.qty;
         exec_notional += fill.qty * fill.price;
         commissions += fill.commission;
@@ -116,14 +116,13 @@ pub fn compute_implementation_shortfall(
         impact_drift += s * fill.qty * (fill.mid_at_fill - p_arr);
     }
 
-    if q > x * (1.0 + 1e-9) {
-        return Err(TcaError::InvalidInput(format!(
-            "total filled quantity ({q}) exceeds target_qty ({x})"
-        )));
-    }
     let unfilled = (x - q).max(0.0);
     let fill_rate = (q / x).min(1.0);
-    let vwap_exec = if q > 0.0 { Some(exec_notional / q) } else { None };
+    let vwap_exec = if q > 0.0 {
+        Some(exec_notional / q)
+    } else {
+        None
+    };
     let explicit_cost = commissions + fees;
 
     let paper_pnl = s * x * (p_end - p0);
@@ -149,6 +148,21 @@ pub fn compute_implementation_shortfall(
     let sum_4way = delay_cost + execution_cost + opportunity_cost + explicit_cost;
     let conservation_residual = (total_shortfall - sum_4way).abs();
 
+    if ![
+        bps_scale,
+        dec_notional,
+        exec_notional,
+        spread_cost,
+        impact_drift,
+        total_shortfall,
+        conservation_residual,
+        total_shortfall * bps_scale,
+    ]
+    .iter()
+    .all(|x| x.is_finite())
+    {
+        return Err(TcaError::NumericalError("shortfall overflow".into()));
+    }
     Ok(ImplementationShortfall {
         order_id: order.order_id.clone(),
         side: order.side,
@@ -184,7 +198,7 @@ pub fn compute_implementation_shortfall(
 }
 
 /// Portfolio-level notional-weighted Implementation Shortfall attribution across multiple parent orders.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
 pub struct PortfolioShortfallSummary {
     pub order_count: usize,
     pub buy_order_count: usize,

@@ -336,7 +336,7 @@ fn test_gatheral_impact_integrals_nda_and_reversion_separation() {
         );
     }
 
-    // 3. NDA check: power-law delta=0.5 requires gamma >= 0.5; exponential requires delta == 1
+    // 3. Exponent screen for the unshifted power law.
     let nda_ok = GatheralModel {
         kappa: 1.0,
         delta: 0.5,
@@ -349,8 +349,8 @@ fn test_gatheral_impact_integrals_nda_and_reversion_separation() {
         permanent_weight: 0.3,
         kernel: DecayKernel::PowerLaw { tau_0: 30.0, gamma: 0.3 },
     };
-    assert!(nda_ok.satisfies_no_dynamic_arbitrage());
-    assert!(!nda_bad.satisfies_no_dynamic_arbitrage());
+    assert!(nda_ok.passes_exponent_screen() && !nda_ok.satisfies_no_dynamic_arbitrage());
+    assert!(!nda_bad.passes_exponent_screen() && !nda_bad.satisfies_no_dynamic_arbitrage());
 
     // 4. Post-trade reversion decays monotonically toward permanent level
     let offsets = [0.0, 10.0, 30.0, 100.0, 500.0, 5000.0];
@@ -574,8 +574,7 @@ fn test_edge_cases_and_validation_guards() {
         MarketBar { timestamp_s: 300.0, price: 104.0, volume: 100.0, mid: 104.0 },
         MarketBar { timestamp_s: 400.0, price: 104.0, volume: 100.0, mid: 104.0 },
     ];
-    // Bar 0 holds for 300s at 100.0, Bar 1 holds for 100s at 104.0, Bar 2 at end_s=400 gets tail dt=100s at 104.0
-    // Let's check exact duration weighted formula: (300*100 + 100*104 + 100*104) / 500 = 101.6
+    // The observation at the right endpoint has zero duration.
     let twap = compute_twap(&irreg, 0.0, 400.0).unwrap();
-    assert_close(twap, 101.6, 1e-12, 1e-12, "irregular TWAP");
+    assert_close(twap, 101.0, 1e-12, 1e-12, "irregular TWAP");
 }

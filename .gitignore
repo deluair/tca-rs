@@ -22,3 +22,5 @@ benchmarks/reference_bin
 *.swo
 .vscode/
 .idea/
+*.log
+*.dta

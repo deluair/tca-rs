@@ -1,40 +1,29 @@
-# Codebase Ledger (`tca-rs`)
+# tca-rs codebase ledger
 
-## Module Map
+## Verified 2026-12-30 (America/New_York)
 
-| Path | Responsibility | External Deps |
-|---|---|---|
-| `crates/tca-core/src/types.rs` | `Side`, `ParentOrder`, `ChildFill`, `MarketBar`, `TcaError`, input validators, signed slippage helpers | None (`std` only) |
-| `crates/tca-core/src/shortfall.rs` | Perold (1988) 4-way & 5-way Implementation Shortfall decomposition, Paper vs. Actual P&L, portfolio aggregation | None |
-| `crates/tca-core/src/almgren_chriss.rs` | Discrete & continuous Almgren-Chriss (2000/2001), overflow-free `sinh` ratios, closed-form `(E, V)`, log-space frontier sweep, target-variance bisection solver, $O(N)$ Thomas tridiagonal solver for time-varying profiles | None |
-| `crates/tca-core/src/impact.rs` | Square-root law, Kissell-Glantz I-Star (`I*`) + analytical-Jacobian damped Levenberg-Marquardt calibration, Gatheral (2010) power-law/exponential propagator with exact double-integral execution cost, NDA check, post-trade reversion, LM temp/perm separation | None |
-| `crates/tca-core/src/benchmarks.rs` | Arrival, Full-Day VWAP, Interval-VWAP, duration-weighted TWAP, continuous interpolated PWP, MOC, SEC Rule 605 effective/realized spreads, multi-horizon markouts/reversion, per-venue toxicity analytics | None |
-| `crates/tca-core/tests/tca_integration.rs` | 6 analytical, convergence, parameter-recovery, and edge-case integration tests | `tca-core` |
-| `crates/tca-cli/src/main.rs` | `tca` binary (`demo`, `ac`, `bench`) | `tca-core` |
-| `benchmarks/reference.c` | Independent C99 (`clang -O3 -lm`) reference implementation of all 3 benchmark workloads | `libc`, `libm` |
-| `benchmarks/check.py` | Independent Python/NumPy reference implementation, parity verifier, and `benchmarks/results.json` generator | `numpy` |
-| `scripts/verify.sh` | Executable 6-gate local CI verification script | `cargo`, `clang`, `python3`+`numpy` |
+The release workspace contains `tca-core` and the `tca` executable. The release profile uses optimization level 3, fat LTO and one code generation unit. The local gate adds native CPU targeting. Source dates and checksums are in [the manifest](../data/MANIFEST.md). [The receipt](../benchmarks/results.json) uses UTC.
 
-## Verified Mathematical Invariants
+| Module under `crates/tca-core/src` | Contract and verification |
+|---|---|
+| `types.rs`, `shortfall.rs` | Buy costs use positive sign. Fill quantities are positive and fees may include rebates. Parent chronology and overfill checks are shared. The existing mirrored buy/sell integration case verifies paper less actual P&L, the four components, spread plus drift and alternative full-order delay. |
+| `benchmarks.rs` | Sorted seconds, inclusive VWAP endpoints, fractional PWP boundary. TWAP integrates the price held at the left edge and stops at the right edge. Markouts use quote midpoints and reject uncovered horizons. Venue keys are borrowed during aggregation. Effective spread equals realized spread plus twice signed markout. |
+| `almgren_chriss.rs` | Scalar frontier moments use geometric sums and a small-argument expansion without materializing trajectories. The time-varying Thomas system charges post-trade holdings the variance of that interval. The integration suite compares uniform profiles, trajectory sums, target variance and the continuous limit. |
+| `impact.rs` | I-Star and decay LM steps use column-scaled undamped Jacobian SVD, including a rank check before damping. Exponential schedules carry two states in linear time. Uniform power-law grids reuse lag integrals but still require quadratic convolution. The suite checks quadrature, permanent impact, reversion and I-Star recovery. |
+| `empirical.rs` | CSV, gzip and JSON readers use csv, flate2 and serde. Milliseconds and signed aggressor quantities are stored in separate columns. Trade-price markouts exclude censored rows. Decay lookup covers millisecond gaps below 2048, with direct exponential fallback. Batched liquidation uses 256-row blocks and scoped threads. |
+| `inference.rs` | nalgebra SVD regression with intercept, slope, leverage, condition number and residual diagnostics. CRV2 uses the inverse square root of the cluster leverage adjustment. CRV3 uses deletion differences around the full-sample estimate with factor (G−1)/G. rand supplies reproducible pairs draws. |
 
-1. **Perold Conservation Identity**: `total_shortfall == paper_pnl - actual_pnl == delay_cost + execution_cost + opportunity_cost + explicit_cost` (residual `< 1e-9` in currency, `< 1e-12` in bps), `spread_cost + market_impact_drift == execution_cost`, and `full_order_delay_cost + arrival_opportunity_cost == delay_cost + opportunity_cost`.
-2. **Almgren-Chriss Discrete Exactness**:
-   - Trajectory sum `sum(n_k) == X` and `n_k == x_{k-1} - x_k` across `lambda in [0, 1e10]`.
-   - Direct trajectory summation matches closed-form Eq. 18-19 (`closed_form_ev`) to relative tolerance `< 1e-10`.
-   - $O(N)$ Thomas tridiagonal solver (`solve_time_varying_almgren_chriss`) matches uniform closed-form `solve_almgren_chriss` to `< 1e-11`.
-   - Euler-Maclaurin discrete-to-continuous limit: `V_discrete + 0.5 * sigma^2 * X^2 * tau == V_continuous + O(tau^2)` verified to `< 1e-4` at `N = 2,000` and `N = 10,000`.
-3. **Gatheral (2010) Analytical Integrals**:
-   - Linear permanent limit (`c_perm = 1, delta = 1`) is path-independent and equals `0.5 * gamma * X^2` to `1e-12`.
-   - Exact closed-form double integrals (`integral_1`, `integral_2`, including smooth `gamma = 1` and `gamma = 2` limits) agree with fine midpoint quadrature across PowerLaw and Exponential kernels.
-   - Uniform-grid $O(N)$ precomputed lag table produces identical checksums (`5.04e-13`) to the direct $O(N^2)$ C reference.
-4. **Kissell-Glantz I-Star Recovery**: Levenberg-Marquardt recovers all 5 noiseless parameters `(a1, a2, a3, b1, a4)` to `< 1e-6` relative error (`RMSE < 1e-7 bps`).
-5. **SEC Rule 605 Spread Identity**: `effective_spread_bps == realized_spread_bps(dt) + 2 * markout_bps(dt)` verified to `< 1e-10` across all horizons.
+## Resolved 2026-12-30
 
-## Verification Receipts
+- The original benchmark used generated orders, different output materialization in C and Rust, and unequal propagator work. Replaced all timed generators with measured trade and equity inputs. Removed the generated CLI demo and silent numeric flag fallbacks. The CLI accepts individual schedules and portfolios, distinguishes auction prices from last-trade proxies and exposes empirical fits.
+- The old irregular TWAP test assigned an extra 100 seconds to the final observation. The corrected integral is (300 × 100 + 100 × 104) / 400 = 101. Endpoints, NaN intervals, fill windows and unavailable future observations now have explicit handling.
+- The shifted power kernel is bounded at zero. For equal quantity Q bought at rate a then sold at b > a, the constant-kernel cost is κ Q² (b^(δ−1) − a^(δ−1)) / 2. For δ < 1 it is negative and the sign persists as durations shrink with a fixed rate ratio. The exponent screen is separate from the bounded-kernel no-arbitrage result. The existing integration case now checks both.
+- The prior zero-variance solver substituted an arbitrary large risk aversion. A strictly positive TWAP variance with a zero target now returns an error. The two-point log sweep includes the maximum. Near-zero decay integrals use series and expm1 evaluations.
+- Zero hosted workflows. The local verifier checks ignored and tracked paths, source hygiene, rustfmt on library and CLI sources, Clippy, the native release binary, the six existing integration cases, CLI smoke runs, source hashes, inference and numerical parity.
 
-- `./scripts/verify.sh`: 6/6 gates PASS (`RUSTFLAGS="-D warnings"`, Mach-O ad-hoc codesigned, zero GitHub Actions workflows, zero placeholders).
-- `cargo test --release`: 6/6 integration tests PASS in 0.06s.
-- `benchmarks/results.json` (9 runs, Apple M5 Max):
-  - `perold_blotter_tca`: Rust `6.0515 ms` | C `-O3` `0.6960 ms` | Python/NumPy `23.2476 ms` (`parity_ok: true`, `rel_err R/C = 0.0`, `R/Py = 3.15e-14`)
-  - `almgren_chriss_frontier`: Rust `12.3777 ms` | C `-O3` `7.6490 ms` | Python/NumPy `96.0022 ms` (`parity_ok: true`, `rel_err R/C = 0.0`, `R/Py = 3.43e-14`)
-  - `impact_gatheral_kissell`: Rust `5.8708 ms` | C `-O3` `20.9260 ms` | Python/NumPy `43.9603 ms` (`parity_ok: true`, `rel_err R/C = 5.04e-13`, `R/Py = 2.11e-13`)
+## Verification evidence and limits
+
+- Compared all 330,652 staged returns and column names to the source value-weighted section. The daily Binance ZIP matched the exchange digest and the selected 200,000 IDs were consecutive. Independently summed BTC volume and VWAP with decimal arithmetic.
+- Replayed the existing partial-fill case through the individual and portfolio JSON paths and checked its unfilled outcome. Read a JSON extract of the first 1,000 trades with a missing record and confirmed the skipped count.
+- `benchmarks/check.py` checks HC0–HC3, CRV1 and Bartlett HAC against statsmodels. It verifies CRV2 against dense cluster eigensystems and CRV3 against deleted-cluster refits. Bootstrap uncertainty has a positivity check only. The timing harness uses NumPy search, SciPy banded solving and NumPy backward induction plus independent Clang C99 kernels. Each vector component must agree within absolute 1e-10. All timings exclude input preparation. Rscript was unavailable.
+- The public trade slice has no institutional decisions, fees, quotes or cross-venue labels. No empirical parent execution, venue ranking or causal interpretation is supported. The panel supplies historical variance only. The proprietary products were not run. Thread scheduling can reverse close sub-millisecond results.

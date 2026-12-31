@@ -1,120 +1,108 @@
 # tca-rs
 
-Institutional pre-trade and post-trade Transaction Cost Analysis (TCA), Perold Implementation Shortfall attribution, Almgren-Chriss optimal execution, nonlinear market impact calibration, and venue toxicity analytics in zero-dependency Rust.
+Rust library and CLI for implementation shortfall, optimal liquidation, market impact and execution quality. The two bundled datasets answer different questions. Trades show how prices moved after aggressive orders. Industry returns provide historical volatility inputs for a liquidation model.
 
-## Scope
+## Empirical results
 
-`tca-rs` replaces proprietary institutional execution analytics suites (Bloomberg BTCA/TCA, Virtu ITG, Abel Noser, BestX) with an auditable, zero-dependency Rust workspace covering four core domains:
+The [data manifest](data/MANIFEST.md) records the source archives, transformations and SHA-256 hashes. [Measured results](benchmarks/results.json) include the estimates, reference comparisons and individual timings.
 
-1. **Perold (1988) Implementation Shortfall Decomposition (`tca_core::shortfall`)**
-   - Exact four-way conservation across parent orders and child fill schedules (full fills, partial fills, and zero fills):
-     $$\text{IS}_{\$} = \text{Delay} + \text{Execution} + \text{Opportunity} + \text{Explicit}$$
-     $$\text{IS}_{\$} = s \cdot Q(\bar{P} - P_0) + s \cdot (X - Q)(P_{\text{end}} - P_0) + C_{\text{exp}} \equiv \text{Paper P\&L} - \text{Actual P\&L}$$
-   - Execution sub-decomposition into effective half-spread liquidity capture $\sum_i s q_i (p_i - m_i)$ and intra-horizon price impact/drift $\sum_i s q_i (m_i - P_{\text{arr}})$.
-   - Full-order delay $s X (P_{\text{arr}} - P_0)$ plus arrival-based opportunity cost $s(X - Q)(P_{\text{end}} - P_{\text{arr}})$.
-   - Notional-weighted portfolio blotter aggregation with Buy/Sell attribution and conservation residual diagnostics.
+### BTCUSDT spot trades
 
-2. **Almgren-Chriss (2000/2001) Optimal Liquidation & Frontier (`tca_core::almgren_chriss`)**
-   - Overflow-free discrete-time closed-form holdings $x_j$ and trade lists $n_k = x_{k-1} - x_k$ using exponential-ratio evaluation (stable across all $\kappa T \in [0, \infty)$ without `sinh` overflow) and cancellation-free $\operatorname{acosh}(1 + u) = \ln(1 + u + \sqrt{2u + u^2})$.
-   - Exact discrete closed-form $(E(x), V(x))$ equations alongside continuous-time analytical limits.
-   - Mean-variance efficient frontier sweeps across risk aversion $\lambda$, plus safeguarded monotonic root-finding (`solve_lambda_for_target_variance`) for target variance $V^*$.
-   - General time-varying / intraday U-shaped volume-and-volatility Almgren-Chriss solver (`solve_time_varying_almgren_chriss`) using an exact $O(N)$ symmetric positive-definite tridiagonal Thomas solver.
+The first 200,000 [Binance aggregate trades](https://data.binance.vision/data/spot/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2024-01-01.zip) on 2024-01-01 cover 00:00:00 through 06:36:51.105 UTC. Volume was **5,789.70960 BTC** at a VWAP of **42,442.798071 USDT/BTC**.
 
-3. **Nonlinear Square-Root Market Impact Calibration (`tca_core::impact`)**
-   - Canonical square-root law ($I_{\text{bps}} = Y \sigma (Q / \text{ADV})^\delta \times 10^4$) with temporary/permanent split.
-   - Kissell-Glantz I-Star ($I^* = a_1 (Q/\text{ADV})^{a_2} \sigma^{a_3}$, $\text{MI} = I^*(b_1 \text{POV}^{a_4} + (1 - b_1))$) with analytical-Jacobian damped Levenberg-Marquardt nonlinear least-squares calibration (`calibrate_kissell_istar`) enforcing positivity and $b_1 \in (0, 1)$ via unconstrained log/logit reparameterization.
-   - Gatheral (2010) transient decay propagator model ($G(\tau) = c_{\text{perm}} + (1 - c_{\text{perm}}) K(\tau)$ for power-law $(1 + \tau/\tau_0)^{-\gamma}$ and exponential $e^{-\rho \tau}$ kernels) with exact closed-form first and second antiderivatives, $O(N)$ precomputed lag-table acceleration on uniform grids, Gatheral No-Dynamic-Arbitrage check ($\delta + \gamma \ge 1$), post-trade reversion paths, and Levenberg-Marquardt temporary-vs-permanent decay separation (`separate_temp_perm_impact`).
+| Horizon | Eligible trades | Quantity-weighted signed price change (bps) |
+|---|---:|---:|
+| 1 second | 199,795 | +0.697017 |
+| 10 seconds | 198,927 | +1.019636 |
+| 60 seconds | 198,212 | +1.199920 |
 
-4. **Execution Benchmarks, Post-Trade Reversion & Venue Toxicity (`tca_core::benchmarks`)**
-   - Six institutional benchmarks with signed currency and basis-point slippage: Arrival, Full-Day VWAP, Interval-VWAP, duration-weighted TWAP, continuous interpolated Participation-Weighted Price (PWP), and Market-on-Close (MOC).
-   - SEC Rule 605 effective spread, quoted spread, $E/Q$ ratio, price improvement rate, realized spread, and multi-horizon markouts verifying the exact microstructure identity $\text{ES} \equiv \text{RS}(\Delta t) + 2 \cdot \text{MO}(\Delta t)$.
-   - Per-venue execution quality and toxicity analytics (volume share, effective/quoted spread, short/long markouts, fee/rebate bps, all-in net cost, and toxicity index).
+A positive value means the last trade at or before the horizon moved in the aggressor's direction relative to its execution price. Each horizon excludes trades too close to the sample end. Ties use the final record at that millisecond. The tape contains no quotes or parent-order decisions. These are trade-price markouts, with bid-ask bounce and selection effects. They cannot establish causal impact or institutional shortfall.
 
-## Workspace Architecture
+For each interior UTC minute, regress the close-to-close return in bps on an intercept and the signed square root of net aggressive BTC. The prior minute supplies the first reference close. The final incomplete minute is excluded.
 
-```text
-tca-rs/
-├── Cargo.toml                         # Rust 2024 workspace (zero external crate dependencies)
-├── crates/
-│   ├── tca-core/
-│   │   ├── src/
-│   │   │   ├── lib.rs                 # Public API exports
-│   │   │   ├── types.rs               # Side, ParentOrder, ChildFill, MarketBar, TcaError
-│   │   │   ├── shortfall.rs           # Perold (1988) IS decomposition & portfolio aggregation
-│   │   │   ├── almgren_chriss.rs      # Discrete, continuous, frontier, target-V, and Thomas solvers
-│   │   │   ├── impact.rs              # Square-root, Kissell-Glantz I-Star LM, Gatheral (2010)
-│   │   │   └── benchmarks.rs          # Arrival/VWAP/IVWAP/TWAP/PWP/MOC, markouts, venue toxicity
-│   │   └── tests/tca_integration.rs   # Analytical identity, convergence, and recovery test suite
-│   └── tca-cli/
-│       └── src/main.rs                # CLI (`demo`, `ac`, `bench`)
-├── benchmarks/
-│   ├── reference.c                    # Independent Clang -O3 C99 reference kernels
-│   ├── check.py                       # Independent Python/NumPy verifier & benchmark harness
-│   └── results.json                   # Measured same-host timings and checksum parity receipts
-├── docs/CODEBASE_LEDGER.md            # Module map, invariants, and verification ledger
-└── scripts/verify.sh                  # Full local CI gate script
+| Minutes | Slope (bps/√BTC) | HC3 SE | Bartlett HAC SE, 5 lags | R² |
+|---:|---:|---:|---:|---:|
+| 395 | 1.199447 | 0.064875 | 0.072867 | 0.562480 |
+
+The slope measures contemporaneous association within this slice. Seven UTC hour groups give little support for cluster asymptotics. The pairs bootstrap assumes independent observations and does not preserve serial dependence.
+
+### Equity portfolio execution risk
+
+The [Kenneth French 49-industry panel](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/Data_Library/det_49_ind_port.html) has 6,748 trading dates from 2000-01-03 to 2026-10-30. The mean of 329,721 overlapping 20-session sample standard deviations is **1.439774% daily**. Each return series contributes 6,729 windows.
+
+The 32-period discrete Almgren-Chriss exercise minimizes the sum of squared trade fractions plus a penalty on squared post-trade inventory fractions. The penalty equals the scale below times each window's daily return variance. The scale absorbs the time step, risk aversion and liquidity units. These are sensitivity scenarios with unit initial inventory. No liquidity parameters were estimated from returns.
+
+| Risk scale | Mean initial trade | Mean sum of squared trade fractions | Mean sum of squared holdings |
+|---:|---:|---:|---:|
+| 1 | 3.3974% | 0.031407 | 9.807051 |
+| 10 | 5.1768% | 0.035484 | 7.964373 |
+| 100 | 13.1217% | 0.073033 | 3.791460 |
+
+## Same-host benchmarks
+
+<!-- timing-start -->
+Apple M5 Max, macOS-27.3.1-arm64-arm-64bit. rustc 1.98.1, Apple clang version 21.0.0, Python 3.12.14, NumPy 2.6.0, SciPy 1.18.1. Median of 9 runs after one warmup.
+
+| Kernel | Rust ms | Clang ms | Python ms | vs Clang | vs Python | Max abs Δ C | Max abs Δ Python |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| markout | 0.2764 | 0.2810 | 5.4982 | 1.02× | 19.89× | 1.665e-15 | 1.181e-13 |
+| pressure | 0.2647 | 0.3290 | 4.5265 | 1.24× | 17.10× | 0.000e+00 | 2.096e-13 |
+| frontier | 1.2793 | 1.8520 | 49.0854 | 1.45× | 38.37× | 2.665e-14 | 3.553e-15 |
+
+Independent repeat with the same data, code and flags.
+
+| Kernel | Rust ms | Clang ms | Python ms | vs Clang | vs Python | Max abs Δ C | Max abs Δ Python |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| markout | 0.3548 | 0.2850 | 5.1826 | 0.80× | 14.61× | 1.665e-15 | 1.181e-13 |
+| pressure | 0.2566 | 0.3240 | 4.3868 | 1.26× | 17.09× | 0.000e+00 | 2.096e-13 |
+| frontier | 1.2575 | 1.8750 | 48.4758 | 1.49× | 38.55× | 2.665e-14 | 3.553e-15 |
+<!-- timing-end -->
+
+Rust led Clang on pressure and frontier in both measurements. The markout lead reversed in the repeat. Speedup is reference median divided by Rust median. Errors are the largest **absolute** differences across all components of each checksum vector. The local gate requires each difference to be at most `1e-10`. Rscript was absent from PATH on the measurement host. No vendor terminal or Stata timing was measured.
+
+- **markout** computes all three signed markouts above. Rust shares volume and price calculations across horizons, C advances a separate cursor per horizon, and NumPy uses vectorized binary searches.
+- **pressure** applies signed square-root size impulses to an exponentially decaying state with a 10-second half-life. The checksums are terminal and root-mean-square states in √BTC. Rust caches common millisecond decays inside the timed kernel, C evaluates the exponential directly, and SciPy solves the equivalent bidiagonal system. This is an unscaled flow statistic.
+- **frontier** evaluates 989,163 liquidation scenarios and compares all nine means in the equity table. Rust joins equal-length subpaths by doubling and differentiates the optimal loss to recover exposure. The independent C and NumPy references use backward induction one period at a time.
+
+Rust and C use eight workers for markouts and frontiers and one for the sequential pressure calculation. Worker startup and reductions are timed. Python uses vectorized NumPy and SciPy on one process. Parsing, rolling variance preparation, process launch and output serialization are excluded. Rust uses native CPU targeting, fat LTO and one codegen unit. Clang uses `-O3 -mcpu=native` on Arm with contraction disabled. Sub-millisecond results can change with scheduling and load.
+
+## Use
+
+From the repository root with a current stable Rust toolchain, run
+
+```sh
+cargo build --release --locked
+target/release/tca tape data/btc.csv.gz
+target/release/tca fit data/btc.csv.gz hac
+target/release/tca ac --shares 1000000 --horizon 5 --steps 5 --lambda 1e-6
+target/release/tca bench --iterations 9 data/btc.csv.gz data/ff49.csv.gz
 ```
 
-## Quick Start
+`tape` and `fit` read CSV with headers or JSON arrays, optionally gzip compressed. Use `timestamp_ms` (nondecreasing Unix milliseconds), `price`, `qty` and `side` (aggressor buy or sell). CSV blanks, NA, N/A, NaN, null and dots, or missing/null JSON fields, drop that observation. `tape` reports the skipped count. Invalid numbers, nonpositive prices or sizes and backward timestamps fail. Panel CSV starts with a strictly increasing numeric `date` followed by decimal return columns. Incomplete rolling windows are excluded.
 
-### Build and Verify Locally
+`fit` accepts `hc0` through `hc3`, `crv1` through `crv3` (UTC hour), `hac` (Bartlett, five lags) or `bootstrap` (999 pairs draws, seed 42). These standard errors apply to the slope. The library accepts custom cluster labels, lag count, bootstrap size and seed. For square-root order calibration pass `10000 × daily_volatility × sqrt(quantity / ADV)` and measured impact in bps to [fit_impact](crates/tca-core/src/inference.rs).
 
-```bash
-./scripts/verify.sh
-```
+### Parent and child schedules
 
-### CLI Usage
+Run `target/release/tca analyze orders.json` on an object or array of objects with unique parent IDs. Arrays return per-order details and a decision-notional-weighted portfolio summary. See [input types](crates/tca-core/src/types.rs) for the field definitions.
 
-```bash
-# Run end-to-end Perold IS, 6 benchmarks, markouts, and venue toxicity demo
-cargo run --release -- demo
+| JSON key | Contents |
+|---|---|
+| `order` | `order_id`, `side`, `target_qty`, `decision_price`, `arrival_price`, `close_price`, `decision_time_s`, `arrival_time_s`, `end_time_s`, `adv`, `daily_volatility` |
+| `fills` | Array of `timestamp_s`, `qty`, `price`, `venue`, `commission`, `fee`, `mid_at_fill`, `spread_at_fill`. Empty means unfilled. |
+| `bars` | Optional ordered array of `timestamp_s`, `price`, `volume`, `mid`. Supply the whole session for full-day VWAP. |
+| `pwp_rate`, `auction_price`, `horizons_s` | Optional participation fraction (default 0.20), official closing auction price and increasing markout offsets in seconds. Venue metrics use the first and last offsets. |
 
-# Compute a 5-step Almgren-Chriss optimal liquidation schedule
-cargo run --release -- ac --shares 1000000 --horizon 5 --steps 5 --lambda 1e-6
+Use consistent currency, quantities and seconds within a schedule. Positive slippage means cost. Fees can include negative rebates. Perold shortfall equals paper P&L less actual P&L. Delay and execution apply to filled quantity, opportunity cost to remaining quantity versus the decision price, and commissions and fees enter once. Fill times must lie within the active window.
 
-# Run the 3-workload release benchmark kernel (JSON output)
-cargo run --release -- bench --iterations 9
-```
+With fills and bars the report includes arrival, full-session and interval VWAP, duration-weighted TWAP, fractional-boundary PWP and MOC. TWAP holds the price prevailing at the start until the next observation. PWP uses available volume if the desired participation window exceeds the tape. MOC falls back to a labelled last-trade proxy. Midpoint markouts require tape coverage through the requested horizon. Spread and venue diagnostics do not constitute a regulatory report.
 
-### Library Usage
+### Model boundaries
 
-```rust
-use tca_core::*;
+[Almgren-Chriss](crates/tca-core/src/almgren_chriss.rs) supports single-asset discrete and continuous solutions, frontiers, target variance and a time-varying tridiagonal solve. Cross-asset impact is outside scope. [Impact models](crates/tca-core/src/impact.rs) include square-root, Kissell-Glantz I-Star, exponential and shifted power-law propagators and temporary/permanent reversion fits. Nonlinear fits are local and return convergence diagnostics. Damping cannot identify a singular design. For bounded kernels the unshifted power-law exponent screen alone cannot establish absence of price manipulation.
 
-let params = AlmgrenChrissParams {
-    shares: 1_000_000.0,
-    horizon: 5.0,
-    steps: 5,
-    sigma: 0.95,
-    gamma: 2.5e-7,
-    eta: 2.5e-6,
-    epsilon: 0.0625,
-};
-let traj = solve_almgren_chriss(&params, 1e-6).unwrap();
-let target = solve_lambda_for_target_variance(&params, 0.35 * solve_almgren_chriss(&params, 0.0).unwrap().variance).unwrap();
-```
+## Local verification
 
-## Measured Benchmarks & Numerical Parity
+Install Clang, rustfmt, Clippy and Python 3.12 with NumPy, SciPy, pandas and statsmodels. Set `PYTHON_BIN` to select an interpreter. Run `./scripts/verify.sh` for the release build, integration suite, CLI checks, data verification, independent regression checks and benchmarks. Fresh results go to `target/results.json`. Use `RECORD=1 ./scripts/verify.sh` to replace the tracked receipt and regenerate its timing table. Verification runs locally.
 
-Measured on the same host (`Apple M5 Max`, arm64, Darwin 27.3.0, `rustc 1.98.1`, `Apple clang 21.0.0 -O3`, Python `3.12.14`, NumPy `2.5.3`) across 9 timed iterations after warmup. Source of truth: [`benchmarks/results.json`](benchmarks/results.json).
-
-| Workload | Description | Rust Median | Clang `-O3` Median | Python/NumPy Median | Rust vs Python/NumPy | Rel. Error (Rust vs C / Py) |
-|---|---|---:|---:|---:|---:|---:|
-| `perold_blotter_tca` | 2,000 orders x 25 fills (50,000 fills): Perold IS + 6 benchmarks + 4-venue toxicity | **6.05 ms** | 0.70 ms | 23.25 ms | **3.84x** | `0.00e+00` / `3.15e-14` |
-| `almgren_chriss_frontier` | 2,000 frontier trajectories (780,000 nodes) + 500 time-varying Thomas solves ($N=390$) | **12.38 ms** | 7.65 ms | 96.00 ms | **7.76x** | `0.00e+00` / `3.43e-14` |
-| `impact_gatheral_kissell` | 120 Gatheral 2010 $O(N^2)$ schedules ($N=120$) + 100 Kissell I-Star LM calibrations ($n=300$) | **5.87 ms** | 20.93 ms | 43.96 ms | **7.49x** | `5.04e-13` / `2.11e-13` |
-
-Notes on C `-O3` comparison:
-- On `impact_gatheral_kissell`, Rust runs **3.56x faster** than the direct C reference because `simulate_gatheral_schedule` automatically detects uniform interval spacing and replaces $O(N^2)$ `pow` evaluations with an exact $O(N)$ precomputed lag-difference table while preserving IEEE-754 parity (`5.04e-13`).
-- On `perold_blotter_tca` and `almgren_chriss_frontier`, `tca-cli` exercises the full library API (allocating typed `ParentOrder`, `ChildFill`, `String` venue keys, `BTreeMap` aggregation, and full trajectory vectors), whereas `benchmarks/reference.c` accumulates directly into stack arrays with integer venue indices `0..3` and skips trajectory vector materialization.
-
-## Honest Limitations
-
-- **Single-asset execution trajectories**: `almgren_chriss` models single-asset liquidation and time-varying intraday liquidity/volatility curves; multi-asset correlated basket optimization with cross-impact matrices is not yet implemented.
-- **Synchronous tape model**: Markout lookups use last-observation-carried-forward (`lookup_mid_at`) on a sorted `MarketBar` slice; nanosecond L3 order-book reconstruction, auction imbalances, and cross-venue clock skew adjustments are outside scope.
-- **Local deterministic optimization**: Levenberg-Marquardt calibration (`calibrate_kissell_istar`, `separate_temp_perm_impact`) converges to a local least-squares minimum from the supplied starting point; multi-start global search is left to callers when fitting severely collinear empirical blotters.
-- **CLI data ingestion**: The CLI ships with analytical subcommands (`demo`, `ac`, `bench`) and zero external dependencies; CSV/Parquet blotter ingestion is intended to be wired at the caller layer using `tca-core`.
-
-## License
-
-MIT. See [`LICENSE`](LICENSE).
+[MIT license](LICENSE) for the code. Dataset provenance is documented separately in the [manifest](data/MANIFEST.md).

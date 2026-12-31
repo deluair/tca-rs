@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use crate::types::{ChildFill, MarketBar, ParentOrder, Side, TcaError};
 
 /// Complete benchmark slippage report for a parent order against market tape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
 pub struct BenchmarkSlippageReport {
     pub order_id: String,
     pub side: Side,
@@ -52,7 +52,7 @@ pub struct BenchmarkSlippageReport {
 }
 
 /// Post-trade markout & reversion analytics at a single lookahead horizon `horizon_s`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, Debug, Clone, Copy, PartialEq)]
 pub struct HorizonMarkout {
     pub horizon_s: f64,
     /// Volume-weighted markout across child fills (bps): `s * (mid(t_i + dt) - mid_i) / mid_i * 10_000`.
@@ -68,7 +68,7 @@ pub struct HorizonMarkout {
 }
 
 /// Post-trade reversion summary across multiple lookahead horizons.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
 pub struct PostTradeReversionReport {
     pub order_id: String,
     pub side: Side,
@@ -79,7 +79,7 @@ pub struct PostTradeReversionReport {
 }
 
 /// Per-venue execution quality and toxicity analytics.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
 pub struct VenueToxicityMetrics {
     pub venue: String,
     pub fill_count: usize,
@@ -108,10 +108,24 @@ pub struct VenueToxicityMetrics {
     pub toxicity_score: f64,
 }
 
+impl BenchmarkSlippageReport {
+    /// Replace the last-trade proxy with a supplied official closing auction.
+    pub fn set_auction_price(&mut self, price: f64) -> Result<(), TcaError> {
+        if !price.is_finite() || price <= 0.0 {
+            return Err(TcaError::InvalidInput("invalid auction price".into()));
+        }
+        self.moc_price = price;
+        self.moc_slippage_bps = self.side.slippage_bps(self.exec_vwap, price);
+        Ok(())
+    }
+}
+
 /// Validates that market bars are non-empty and sorted by `timestamp_s`.
 fn validate_bars(bars: &[MarketBar]) -> Result<(), TcaError> {
     if bars.is_empty() {
-        return Err(TcaError::InvalidInput("market bars must not be empty".into()));
+        return Err(TcaError::InvalidInput(
+            "market bars must not be empty".into(),
+        ));
     }
     bars[0].validate()?;
     for i in 1..bars.len() {
@@ -151,81 +165,70 @@ fn compute_vwap_unchecked(bars: &[MarketBar]) -> Result<f64, TcaError> {
         pv += b.price * b.volume;
         vol += b.volume;
     }
-    if vol <= 0.0 {
-        return Err(TcaError::InvalidInput("total market volume must be > 0 for VWAP".into()));
-    }
-    Ok(pv / vol)
-}
-
-/// Computes Interval-VWAP across bars with `start_s <= timestamp_s <= end_s`.
-pub fn compute_interval_vwap(bars: &[MarketBar], start_s: f64, end_s: f64) -> Result<f64, TcaError> {
-    validate_bars(bars)?;
-    compute_interval_vwap_unchecked(bars, start_s, end_s)
-}
-
-fn compute_interval_vwap_unchecked(bars: &[MarketBar], start_s: f64, end_s: f64) -> Result<f64, TcaError> {
-    if end_s < start_s {
-        return Err(TcaError::InvalidInput("end_s must be >= start_s".into()));
-    }
-    let start_idx = bars.partition_point(|b| b.timestamp_s < start_s);
-    let end_idx = bars.partition_point(|b| b.timestamp_s <= end_s);
-    let mut pv = 0.0;
-    let mut vol = 0.0;
-    for b in &bars[start_idx..end_idx] {
-        pv += b.price * b.volume;
-        vol += b.volume;
-    }
-    if vol <= 0.0 {
+    if !vol.is_finite() || !pv.is_finite() || vol <= 0.0 {
         return Err(TcaError::InvalidInput(
-            "no market volume within interval [start_s, end_s]".into(),
+            "total market volume must be > 0 for VWAP".into(),
         ));
     }
     Ok(pv / vol)
 }
 
+/// Computes Interval-VWAP across bars with `start_s <= timestamp_s <= end_s`.
+pub fn compute_interval_vwap(
+    bars: &[MarketBar],
+    start_s: f64,
+    end_s: f64,
+) -> Result<f64, TcaError> {
+    validate_bars(bars)?;
+    compute_interval_vwap_unchecked(bars, start_s, end_s)
+}
+
+fn compute_interval_vwap_unchecked(
+    bars: &[MarketBar],
+    start_s: f64,
+    end_s: f64,
+) -> Result<f64, TcaError> {
+    if !start_s.is_finite() || !end_s.is_finite() || end_s < start_s {
+        return Err(TcaError::InvalidInput("end_s must be >= start_s".into()));
+    }
+    let start_idx = bars.partition_point(|b| b.timestamp_s < start_s);
+    let end_idx = bars.partition_point(|b| b.timestamp_s <= end_s);
+    compute_vwap_unchecked(&bars[start_idx..end_idx])
+}
+
 /// Computes time-weighted average price (TWAP) over `[start_s, end_s]`.
 ///
-/// Uses exact duration weighting across bars inside `[start_s, end_s]` when timestamps span positive
-/// duration, and falls back to equal-weighted average if only one bar falls in the interval.
+/// Holds the last observed price until the next observation or the interval end.
 pub fn compute_twap(bars: &[MarketBar], start_s: f64, end_s: f64) -> Result<f64, TcaError> {
     validate_bars(bars)?;
     compute_twap_unchecked(bars, start_s, end_s)
 }
 
 fn compute_twap_unchecked(bars: &[MarketBar], start_s: f64, end_s: f64) -> Result<f64, TcaError> {
-    if end_s < start_s {
+    if !start_s.is_finite() || !end_s.is_finite() || end_s < start_s {
         return Err(TcaError::InvalidInput("end_s must be >= start_s".into()));
     }
-    let start_idx = bars.partition_point(|b| b.timestamp_s < start_s);
-    let end_idx = bars.partition_point(|b| b.timestamp_s <= end_s);
-    let slice = &bars[start_idx..end_idx];
-    if slice.is_empty() {
+    let first = bars.partition_point(|b| b.timestamp_s <= start_s);
+    if first == 0 {
         return Err(TcaError::InvalidInput(
-            "no market bars within interval [start_s, end_s]".into(),
+            "no price at or before TWAP start".into(),
         ));
     }
-    if slice.len() == 1 {
-        return Ok(slice[0].price);
+    let mut price = bars[first - 1].price;
+    if start_s == end_s {
+        return Ok(price);
     }
-
-    let mut weighted_sum = 0.0;
-    let mut total_dt = 0.0;
-    for i in 0..slice.len() {
-        let dt = if i + 1 < slice.len() {
-            slice[i + 1].timestamp_s - slice[i].timestamp_s
-        } else {
-            (end_s - slice[i].timestamp_s).max(slice[i].timestamp_s - slice[i - 1].timestamp_s)
-        };
-        if dt > 0.0 {
-            weighted_sum += slice[i].price * dt;
-            total_dt += dt;
+    let mut last = start_s;
+    let mut area = 0.0;
+    for b in &bars[first..] {
+        if b.timestamp_s >= end_s {
+            break;
         }
+        area += price * (b.timestamp_s - last);
+        price = b.price;
+        last = b.timestamp_s;
     }
-    if total_dt > 0.0 {
-        Ok(weighted_sum / total_dt)
-    } else {
-        Ok(slice.iter().map(|b| b.price).sum::<f64>() / (slice.len() as f64))
-    }
+    Ok((area + price * (end_s - last)) / (end_s - start_s))
 }
 
 /// Computes Participation-Weighted Price (`PWP(rate)`) starting at `arrival_time_s`.
@@ -250,6 +253,9 @@ fn compute_pwp_unchecked(
     order_qty: f64,
     participation_rate: f64,
 ) -> Result<f64, TcaError> {
+    if !arrival_time_s.is_finite() {
+        return Err(TcaError::InvalidInput("invalid arrival time".into()));
+    }
     if !order_qty.is_finite() || order_qty <= 0.0 {
         return Err(TcaError::InvalidInput("order_qty must be > 0".into()));
     }
@@ -273,12 +279,12 @@ fn compute_pwp_unchecked(
         pv += b.price * take;
         acc_vol += take;
         rem -= take;
-        if rem <= 1e-12 {
+        if rem <= 0.0 {
             break;
         }
     }
 
-    if acc_vol <= 0.0 {
+    if !acc_vol.is_finite() || !pv.is_finite() || acc_vol <= 0.0 {
         return Err(TcaError::InvalidInput(
             "no market volume available at or after arrival_time_s for PWP".into(),
         ));
@@ -310,30 +316,37 @@ pub fn compute_benchmark_slippage(
     let mut pi_shares = 0.0;
 
     for f in fills {
-        f.validate()?;
+        order.check_fill(f, filled_qty + f.qty)?;
         filled_qty += f.qty;
         exec_notional += f.qty * f.price;
         let eff_bps = 2.0 * s * (f.price - f.mid_at_fill) / f.mid_at_fill * 10_000.0;
         let q_bps = f.spread_at_fill / f.mid_at_fill * 10_000.0;
         eff_spread_num += f.qty * eff_bps;
         q_spread_num += f.qty * q_bps;
-        if f.spread_at_fill > 0.0 && s * (f.price - f.mid_at_fill) < 0.5 * f.spread_at_fill - 1e-12 {
+        if f.spread_at_fill > 0.0 && s * (f.price - f.mid_at_fill) < 0.5 * f.spread_at_fill - 1e-12
+        {
             pi_shares += f.qty;
         }
     }
 
     let exec_vwap = exec_notional / filled_qty;
     let full_day_vwap = compute_vwap_unchecked(bars)?;
-    let interval_vwap = compute_interval_vwap_unchecked(bars, order.arrival_time_s, order.end_time_s)?;
+    let interval_vwap =
+        compute_interval_vwap_unchecked(bars, order.arrival_time_s, order.end_time_s)?;
     let twap = compute_twap_unchecked(bars, order.arrival_time_s, order.end_time_s)?;
-    let pwp_price = compute_pwp_unchecked(bars, order.arrival_time_s, filled_qty, pwp_participation_rate)?;
+    let pwp_price = compute_pwp_unchecked(
+        bars,
+        order.arrival_time_s,
+        filled_qty,
+        pwp_participation_rate,
+    )?;
     let moc_price = bars.last().unwrap().price;
 
     let start_idx = bars.partition_point(|b| b.timestamp_s < order.arrival_time_s);
     let end_idx = bars.partition_point(|b| b.timestamp_s <= order.end_time_s);
     let interval_vol: f64 = bars[start_idx..end_idx].iter().map(|b| b.volume).sum();
     let realized_pov = if interval_vol > 0.0 {
-        (filled_qty / interval_vol).min(1.0)
+        filled_qty / interval_vol
     } else {
         0.0
     };
@@ -386,30 +399,44 @@ pub fn compute_post_trade_reversion(
         return Err(TcaError::InvalidInput("fills must not be empty".into()));
     }
     if horizons_s.is_empty() {
-        return Err(TcaError::InvalidInput("horizons_s must not be empty".into()));
+        return Err(TcaError::InvalidInput(
+            "horizons_s must not be empty".into(),
+        ));
     }
 
     let s = order.side.sign();
     let mut total_qty = 0.0;
     let mut eff_spread_num = 0.0;
     for f in fills {
-        f.validate()?;
+        order.check_fill(f, total_qty + f.qty)?;
         total_qty += f.qty;
         eff_spread_num += f.qty * (2.0 * s * (f.price - f.mid_at_fill) / f.mid_at_fill * 10_000.0);
     }
     let effective_spread_bps = eff_spread_num / total_qty;
     let end_mid = lookup_mid_at(bars, order.end_time_s);
-    let intra_order_impact_bps = 10_000.0 * s * (end_mid - order.arrival_price) / order.arrival_price;
+    let intra_order_impact_bps =
+        10_000.0 * s * (end_mid - order.arrival_price) / order.arrival_price;
 
     let mut horizons = Vec::with_capacity(horizons_s.len());
     for &dt in horizons_s {
         if !dt.is_finite() || dt < 0.0 {
-            return Err(TcaError::InvalidInput("horizons_s must be finite >= 0".into()));
+            return Err(TcaError::InvalidInput(
+                "horizons_s must be finite >= 0".into(),
+            ));
+        }
+        if order.arrival_time_s < bars[0].timestamp_s
+            || order.end_time_s + dt > bars.last().unwrap().timestamp_s
+        {
+            return Err(TcaError::InvalidInput("markout outside tape".into()));
         }
         let mut mo_num = 0.0;
         let mut rs_num = 0.0;
         for f in fills {
-            let fut_mid = lookup_mid_at(bars, f.timestamp_s + dt);
+            let fut_mid = if dt == 0.0 {
+                f.mid_at_fill
+            } else {
+                lookup_mid_at(bars, f.timestamp_s + dt)
+            };
             let mo = 10_000.0 * s * (fut_mid - f.mid_at_fill) / f.mid_at_fill;
             let rs = 20_000.0 * s * (f.price - fut_mid) / f.mid_at_fill;
             mo_num += f.qty * mo;
@@ -455,7 +482,9 @@ pub fn compute_venue_toxicity(
 ) -> Result<Vec<VenueToxicityMetrics>, TcaError> {
     validate_bars(bars)?;
     if tagged_fills.is_empty() {
-        return Err(TcaError::InvalidInput("tagged_fills must not be empty".into()));
+        return Err(TcaError::InvalidInput(
+            "tagged_fills must not be empty".into(),
+        ));
     }
     if !short_horizon_s.is_finite()
         || short_horizon_s < 0.0
@@ -481,14 +510,27 @@ pub fn compute_venue_toxicity(
         commissions: f64,
     }
 
-    let mut by_venue: BTreeMap<String, Acc> = BTreeMap::new();
+    let mut by_venue: BTreeMap<&str, Acc> = BTreeMap::new();
     let mut total_qty = 0.0;
 
     for (side, f) in tagged_fills {
         f.validate()?;
         let s = side.sign();
-        let fut_short = lookup_mid_at(bars, f.timestamp_s + short_horizon_s);
-        let fut_long = lookup_mid_at(bars, f.timestamp_s + long_horizon_s);
+        if f.timestamp_s < bars[0].timestamp_s
+            || f.timestamp_s + long_horizon_s > bars.last().unwrap().timestamp_s
+        {
+            return Err(TcaError::InvalidInput("venue markout outside tape".into()));
+        }
+        let fut_short = if short_horizon_s == 0.0 {
+            f.mid_at_fill
+        } else {
+            lookup_mid_at(bars, f.timestamp_s + short_horizon_s)
+        };
+        let fut_long = if long_horizon_s == 0.0 {
+            f.mid_at_fill
+        } else {
+            lookup_mid_at(bars, f.timestamp_s + long_horizon_s)
+        };
 
         let eff = 20_000.0 * s * (f.price - f.mid_at_fill) / f.mid_at_fill;
         let q_sp = 10_000.0 * f.spread_at_fill / f.mid_at_fill;
@@ -496,7 +538,7 @@ pub fn compute_venue_toxicity(
         let mo_l = 10_000.0 * s * (fut_long - f.mid_at_fill) / f.mid_at_fill;
         let rs_s = 20_000.0 * s * (f.price - fut_short) / f.mid_at_fill;
 
-        let entry = by_venue.entry(f.venue.clone()).or_default();
+        let entry = by_venue.entry(&f.venue).or_default();
         entry.count += 1;
         entry.qty += f.qty;
         entry.notional += f.qty * f.price;
@@ -524,7 +566,7 @@ pub fn compute_venue_toxicity(
         let toxicity_score = short_mo / half_q;
 
         out.push(VenueToxicityMetrics {
-            venue,
+            venue: venue.to_owned(),
             fill_count: a.count,
             filled_qty: a.qty,
             executed_notional: a.notional,

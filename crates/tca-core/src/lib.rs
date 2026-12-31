@@ -3,7 +3,9 @@
 
 pub mod almgren_chriss;
 pub mod benchmarks;
+pub mod empirical;
 pub mod impact;
+pub mod inference;
 pub mod shortfall;
 pub mod types;
 

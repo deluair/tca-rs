@@ -54,25 +54,35 @@ impl AlmgrenChrissParams {
 
     pub fn validate(&self) -> Result<(), TcaError> {
         if !self.shares.is_finite() || self.shares <= 0.0 {
-            return Err(TcaError::InvalidInput("shares must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "shares must be finite and > 0".into(),
+            ));
         }
         if !self.horizon.is_finite() || self.horizon <= 0.0 {
-            return Err(TcaError::InvalidInput("horizon must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "horizon must be finite and > 0".into(),
+            ));
         }
-        if self.steps == 0 {
+        if self.steps == 0 || self.steps >= (isize::MAX as usize) / 8 || self.tau() == 0.0 {
             return Err(TcaError::InvalidInput("steps must be >= 1".into()));
         }
         if !self.sigma.is_finite() || self.sigma <= 0.0 {
-            return Err(TcaError::InvalidInput("sigma must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "sigma must be finite and > 0".into(),
+            ));
         }
         if !self.gamma.is_finite() || self.gamma < 0.0 {
-            return Err(TcaError::InvalidInput("gamma must be finite and >= 0".into()));
+            return Err(TcaError::InvalidInput(
+                "gamma must be finite and >= 0".into(),
+            ));
         }
         if !self.eta.is_finite() || self.eta <= 0.0 {
             return Err(TcaError::InvalidInput("eta must be finite and > 0".into()));
         }
         if !self.epsilon.is_finite() || self.epsilon < 0.0 {
-            return Err(TcaError::InvalidInput("epsilon must be finite and >= 0".into()));
+            return Err(TcaError::InvalidInput(
+                "epsilon must be finite and >= 0".into(),
+            ));
         }
         let et = self.eta_tilde();
         if !et.is_finite() || et <= 0.0 {
@@ -151,7 +161,7 @@ pub fn acosh_1_plus(u: f64) -> f64 {
         return 0.0;
     }
     if u > 1e100 {
-        (2.0 * u).ln()
+        u.ln() + std::f64::consts::LN_2
     } else {
         // acosh(1 + u) = ln(1 + u + sqrt(2u + u^2))
         (u + (u * (2.0 + u)).sqrt()).ln_1p()
@@ -197,7 +207,9 @@ pub fn solve_almgren_chriss(
 ) -> Result<AlmgrenChrissTrajectory, TcaError> {
     params.validate()?;
     if !lambda.is_finite() || lambda < 0.0 {
-        return Err(TcaError::InvalidInput("lambda must be finite and >= 0".into()));
+        return Err(TcaError::InvalidInput(
+            "lambda must be finite and >= 0".into(),
+        ));
     }
 
     let n = params.steps;
@@ -214,9 +226,11 @@ pub fn solve_almgren_chriss(
         times.push((j as f64) * tau);
     }
 
-    let kappa_tilde = (lambda * params.sigma * params.sigma / eta_tilde).sqrt();
-    let u = 0.5 * kappa_tilde * kappa_tilde * tau * tau;
-    let kappa_tau = acosh_1_plus(u);
+    let kappa_tilde = lambda.sqrt() * params.sigma / eta_tilde.sqrt();
+    let kappa_tau = 2.0 * (0.5 * kappa_tilde * tau).asinh();
+    if !kappa_tau.is_finite() {
+        return Err(TcaError::NumericalError("AC rate overflow".into()));
+    }
     let kappa = kappa_tau / tau;
     let kappa_t = kappa * t_total;
 
@@ -257,17 +271,16 @@ pub fn solve_almgren_chriss(
     let variance = params.sigma * params.sigma * tau * sum_x2;
     let std_dev = variance.sqrt();
     let utility = expected_cost + lambda * variance;
-    let peak_trade_fraction = trades
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        / x0;
+    let peak_trade_fraction = trades.iter().copied().fold(0.0_f64, f64::max) / x0;
     let half_life = if kappa > 0.0 {
         std::f64::consts::LN_2 / kappa
     } else {
         f64::INFINITY
     };
 
+    if !utility.is_finite() || !variance.is_finite() {
+        return Err(TcaError::NumericalError("AC trajectory overflow".into()));
+    }
     Ok(AlmgrenChrissTrajectory {
         lambda,
         kappa_tilde,
@@ -291,77 +304,68 @@ pub fn solve_almgren_chriss(
 /// Eq. 18–19 without allocating trajectory vectors. Useful for ultra-fast frontier sweeps and
 /// cross-verification against trajectory summation.
 pub fn closed_form_ev(params: &AlmgrenChrissParams, lambda: f64) -> Result<(f64, f64), TcaError> {
-    params.validate()?;
+    let point = frontier_point(params, lambda)?;
+    Ok((point.expected_cost, point.variance))
+}
+
+fn frontier_point(p: &AlmgrenChrissParams, lambda: f64) -> Result<FrontierPoint, TcaError> {
+    p.validate()?;
     if !lambda.is_finite() || lambda < 0.0 {
-        return Err(TcaError::InvalidInput("lambda must be finite and >= 0".into()));
+        return Err(TcaError::InvalidInput(
+            "lambda must be finite and >= 0".into(),
+        ));
     }
-    let n = params.steps as f64;
-    let x0 = params.shares;
-    let t_total = params.horizon;
-    let tau = params.tau();
-    let eta_tilde = params.eta_tilde();
-    let base_cost = 0.5 * params.gamma * x0 * x0 + params.epsilon * x0;
-
-    if params.steps == 1 {
-        let e = base_cost + (eta_tilde / tau) * x0 * x0;
-        return Ok((e, 0.0));
+    let n = p.steps as f64;
+    let tau = p.tau();
+    let eta = p.eta_tilde();
+    let a = 2.0 * (0.5 * lambda.sqrt() * p.sigma / eta.sqrt() * tau).asinh();
+    let z = a * n;
+    let kappa = a / tau;
+    let d = -(-2.0 * z).exp_m1();
+    let scale = if z == 0.0 {
+        0.5 / n
+    } else {
+        -(-a).exp_m1() / d
+    };
+    let cross = (-(2.0 * n - 1.0) * a).exp();
+    let peak = scale * (1.0 + cross);
+    // Sum squared trades and post-trade holdings as fractions of initial inventory.
+    // Expand the latter near zero where the two geometric sums almost cancel.
+    let (sn, sx) = if p.steps == 1 {
+        (1.0, 0.0)
+    } else if z < 0.01 {
+        let m = (n - 1.0) * n;
+        let a2 = (n - 1.0) * (2.0 * n - 1.0) / (6.0 * n);
+        let a4 = a2 * (3.0 * m - 1.0) / (5.0 * n * n);
+        let a6 = a2 * (3.0 * m * m - 3.0 * m + 1.0) / (7.0 * n.powi(4));
+        let w = a2 + z * z * ((a4 - a2) / 3.0 + z * z * (2.0 * a6 - 5.0 * a4 + 3.0 * a2) / 45.0);
+        (peak - 4.0 * (0.5 * a).sinh().powi(2) * w, w)
+    } else {
+        let g = -(-2.0 * a).exp_m1();
+        let tail = (-2.0 * z).exp();
+        let sn = scale * scale * (-(-4.0 * z).exp_m1() / g + 2.0 * n * cross);
+        let sx = ((-2.0 * a).exp() * -(-2.0 * (n - 1.0) * a).exp_m1() / g * (1.0 + tail)
+            - 2.0 * (n - 1.0) * tail)
+            / (d * d);
+        (sn, sx)
+    };
+    let expected_cost =
+        (0.5 * p.gamma + eta / tau * sn) * p.shares * p.shares + p.epsilon * p.shares;
+    let variance = (p.sigma * p.shares).powi(2) * tau * sx;
+    let utility = expected_cost + lambda * variance;
+    if !utility.is_finite() || !kappa.is_finite() || variance < 0.0 {
+        return Err(TcaError::NumericalError("invalid frontier moments".into()));
     }
-
-    let kappa_tilde = (lambda * params.sigma * params.sigma / eta_tilde).sqrt();
-    let kappa_tau = acosh_1_plus(0.5 * kappa_tilde * kappa_tilde * tau * tau);
-    let kappa = kappa_tau / tau;
-    let kt = kappa * t_total;
-
-    if lambda == 0.0 || kt < 1e-5 {
-        // Use exact trajectory sum in the tiny-kappa regime to avoid 0/0 cancellation
-        let traj = solve_almgren_chriss(params, lambda)?;
-        return Ok((traj.expected_cost, traj.variance));
-    }
-
-    if kt > 300.0 {
-        // Asymptotic regime where exp(-2*kt) == 0 in IEEE-754 f64:
-        // E_temp -> eta_tilde * X^2 * tanh(0.5 * kappa_tau) / tau
-        // V -> 0.5 * sigma^2 * X^2 * tau * exp(-kappa_tau) / sinh(kappa_tau)
-        let e_temp = if kappa_tau > 350.0 {
-            (eta_tilde / tau) * x0 * x0
-        } else {
-            (eta_tilde / tau) * x0 * x0 * (0.5 * kappa_tau).tanh()
-        };
-        let v = if kappa_tau > 350.0 {
-            0.0
-        } else {
-            // tau * e^{-kappa_tau} / (1 - e^{-2 kappa_tau}) * ... wait:
-            // sinh(kt)*cosh(kt - kappa_tau) / (sinh^2(kt) * sinh(kappa_tau))
-            // -> e^{-kappa_tau} / sinh(kappa_tau) = 2 e^{-2 kappa_tau} / (1 - e^{-2 kappa_tau})
-            let e2 = (-2.0 * kappa_tau).exp();
-            params.sigma * params.sigma * x0 * x0 * tau * (e2 / (1.0 - e2))
-        };
-        return Ok((base_cost + e_temp, v));
-    }
-
-    // Exact closed-form formulas (Almgren & Chriss 2001, Eq. 18-19)
-    let sinh_kt = kt.sinh();
-    let sinh_kt_sq = sinh_kt * sinh_kt;
-    let sinh_ktau = kappa_tau.sinh();
-    let tanh_half = (0.5 * kappa_tau).tanh();
-
-    let e_temp = eta_tilde
-        * x0
-        * x0
-        * tanh_half
-        * (tau * (2.0 * kt).sinh() + 2.0 * t_total * sinh_ktau)
-        / (2.0 * tau * tau * sinh_kt_sq);
-
-    let v = 0.5
-        * params.sigma
-        * params.sigma
-        * x0
-        * x0
-        * (tau * sinh_kt * (kt - kappa_tau).cosh() - t_total * sinh_ktau)
-        / (sinh_kt_sq * sinh_ktau);
-
-    let _ = n;
-    Ok((base_cost + e_temp, v.max(0.0)))
+    Ok(FrontierPoint {
+        lambda,
+        kappa,
+        half_life: std::f64::consts::LN_2 / kappa,
+        expected_cost,
+        variance,
+        std_dev: variance.sqrt(),
+        utility,
+        peak_trade_fraction: peak,
+    })
 }
 
 /// Computes the continuous-time Almgren-Chriss analytical limit (`N -> infinity`).
@@ -374,22 +378,33 @@ pub fn solve_continuous_almgren_chriss(
     epsilon: f64,
     lambda: f64,
 ) -> Result<ContinuousAlmgrenChriss, TcaError> {
-    if shares <= 0.0 || horizon <= 0.0 || sigma <= 0.0 || eta <= 0.0 || gamma < 0.0 || epsilon < 0.0 || lambda < 0.0 {
+    if ![shares, horizon, sigma, gamma, eta, epsilon, lambda]
+        .iter()
+        .all(|x| x.is_finite())
+        || shares <= 0.0
+        || horizon <= 0.0
+        || sigma <= 0.0
+        || eta <= 0.0
+        || gamma < 0.0
+        || epsilon < 0.0
+        || lambda < 0.0
+    {
         return Err(TcaError::InvalidInput(
             "invalid continuous Almgren-Chriss parameters".into(),
         ));
     }
-    let kappa = (lambda * sigma * sigma / eta).sqrt();
+    let kappa = lambda.sqrt() * sigma / eta.sqrt();
     let kt = kappa * horizon;
     let base = 0.5 * gamma * shares * shares + epsilon * shares;
 
-    let (e_temp, variance) = if kt < 1e-4 {
+    let (e_temp, variance) = if kt < 0.005 {
         // Continuous TWAP limit:
         // E_temp = (eta * X^2 / T) * (1 + (kT)^4 / 45)
         // V      = (sigma^2 * X^2 * T / 3) * (1 - 2 * (kT)^2 / 15)
         let kt2 = kt * kt;
         let e_t = (eta * shares * shares / horizon) * (1.0 + (kt2 * kt2) / 45.0);
-        let v = (sigma * sigma * shares * shares * horizon / 3.0) * (1.0 - 2.0 * kt2 / 15.0);
+        let v = (sigma * sigma * shares * shares * horizon / 3.0)
+            * (1.0 - 2.0 * kt2 / 15.0 + 2.0 * kt2 * kt2 / 105.0);
         (e_t, v)
     } else if kt > 300.0 {
         let e_t = 0.5 * eta * kappa * shares * shares;
@@ -414,6 +429,9 @@ pub fn solve_continuous_almgren_chriss(
         f64::INFINITY
     };
 
+    if !(expected_cost + lambda * variance).is_finite() {
+        return Err(TcaError::NumericalError("continuous AC overflow".into()));
+    }
     Ok(ContinuousAlmgrenChriss {
         lambda,
         kappa,
@@ -432,23 +450,14 @@ pub fn efficient_frontier(
 ) -> Result<Vec<FrontierPoint>, TcaError> {
     params.validate()?;
     if lambdas.is_empty() {
-        return Err(TcaError::InvalidInput("lambdas slice must not be empty".into()));
+        return Err(TcaError::InvalidInput(
+            "lambdas slice must not be empty".into(),
+        ));
     }
-    let mut out = Vec::with_capacity(lambdas.len());
-    for &lam in lambdas {
-        let traj = solve_almgren_chriss(params, lam)?;
-        out.push(FrontierPoint {
-            lambda: traj.lambda,
-            kappa: traj.kappa,
-            half_life: traj.half_life,
-            expected_cost: traj.expected_cost,
-            variance: traj.variance,
-            std_dev: traj.std_dev,
-            utility: traj.utility,
-            peak_trade_fraction: traj.peak_trade_fraction,
-        });
-    }
-    Ok(out)
+    lambdas
+        .iter()
+        .map(|&lam| frontier_point(params, lam))
+        .collect()
 }
 
 /// Generates a log-spaced frontier sweep from `lambda = 0` (TWAP) through `[lambda_min, lambda_max]`.
@@ -461,7 +470,11 @@ pub fn efficient_frontier_logspace(
     if points < 2 {
         return Err(TcaError::InvalidInput("points must be >= 2".into()));
     }
-    if lambda_min <= 0.0 || lambda_max <= lambda_min {
+    if !lambda_min.is_finite()
+        || !lambda_max.is_finite()
+        || lambda_min <= 0.0
+        || lambda_max <= lambda_min
+    {
         return Err(TcaError::InvalidInput(
             "require 0 < lambda_min < lambda_max".into(),
         ));
@@ -475,6 +488,7 @@ pub fn efficient_frontier_logspace(
         let frac = (i as f64) / denom;
         lambdas.push((log_min + frac * (log_max - log_min)).exp());
     }
+    lambdas[points - 1] = lambda_max;
     efficient_frontier(params, &lambdas)
 }
 
@@ -494,16 +508,18 @@ pub fn solve_lambda_for_target_variance(
     if target_variance >= twap.variance {
         return Ok(twap);
     }
-    if params.steps == 1 || target_variance == 0.0 {
-        // Immediate liquidation limit
-        return solve_almgren_chriss(params, 1e18);
+    if target_variance == 0.0 {
+        return Err(TcaError::InvalidInput(
+            "zero variance requires infinite risk aversion".into(),
+        ));
     }
 
     // Bracket lambda such that V(lo) >= target >= V(hi)
     let mut lo = 0.0_f64;
-    let mut hi = (params.eta_tilde() / (params.sigma * params.sigma * params.horizon * params.horizon))
+    let mut hi = (params.eta_tilde()
+        / (params.sigma * params.sigma * params.horizon * params.horizon))
         .max(1e-12);
-    for _ in 0..120 {
+    for _ in 0..512 {
         let (_, v_hi) = closed_form_ev(params, hi)?;
         if v_hi <= target_variance {
             break;
@@ -517,15 +533,20 @@ pub fn solve_lambda_for_target_variance(
         }
     }
 
+    if closed_form_ev(params, hi)?.1 > target_variance {
+        return Err(TcaError::ConvergenceFailure(
+            "unbracketed target variance".into(),
+        ));
+    }
     // Safeguarded bisection (monotone decreasing V(lambda)) to machine tolerance
     for _ in 0..100 {
         let mid = if lo == 0.0 {
             0.5 * hi
         } else {
-            (lo * hi).sqrt()
+            lo.sqrt() * hi.sqrt()
         };
         let (_, v_mid) = closed_form_ev(params, mid)?;
-        if (v_mid - target_variance).abs() <= target_variance * 1e-11 + 1e-15 {
+        if (v_mid - target_variance).abs() <= target_variance * 1e-11 {
             return solve_almgren_chriss(params, mid);
         }
         if v_mid > target_variance {
@@ -537,7 +558,7 @@ pub fn solve_lambda_for_target_variance(
             break;
         }
     }
-    solve_almgren_chriss(params, 0.5 * (lo + hi))
+    solve_almgren_chriss(params, lo + 0.5 * (hi - lo))
 }
 
 /// Time-varying (inhomogeneous) discrete Almgren-Chriss profile for U-shaped intraday volume
@@ -583,7 +604,11 @@ pub fn solve_time_varying_almgren_chriss(
             "shares must be > 0 and lambda must be >= 0".into(),
         ));
     }
-    if !profile.gamma.is_finite() || profile.gamma < 0.0 || !profile.epsilon.is_finite() || profile.epsilon < 0.0 {
+    if !profile.gamma.is_finite()
+        || profile.gamma < 0.0
+        || !profile.epsilon.is_finite()
+        || profile.epsilon < 0.0
+    {
         return Err(TcaError::InvalidInput(
             "gamma and epsilon must be finite and >= 0".into(),
         ));
@@ -598,13 +623,19 @@ pub fn solve_time_varying_almgren_chriss(
         let tau = profile.taus[k];
         let sig = profile.sigmas[k];
         let eta = profile.etas[k];
-        if !tau.is_finite() || tau <= 0.0 || !sig.is_finite() || sig <= 0.0 || !eta.is_finite() || eta <= 0.0 {
+        if !tau.is_finite()
+            || tau <= 0.0
+            || !sig.is_finite()
+            || sig <= 0.0
+            || !eta.is_finite()
+            || eta <= 0.0
+        {
             return Err(TcaError::InvalidInput(
                 "all taus, sigmas, and etas must be finite and > 0".into(),
             ));
         }
         let alpha = eta / tau - 0.5 * profile.gamma;
-        if alpha <= 0.0 {
+        if !alpha.is_finite() || alpha <= 0.0 {
             return Err(TcaError::InvalidInput(format!(
                 "interval {k}: eta_k / tau_k - 0.5 * gamma must be > 0"
             )));
@@ -628,11 +659,11 @@ pub fn solve_time_varying_almgren_chriss(
 
         for j in 0..m {
             // j corresponds to holding x_{j+1} (1-based index j+1)
-            // Variance term on x_{j+1} uses sigma_{j+1}^2 * tau_{j+1} (interval k = j+1 -> 0-based index j+1)
+            // Variance term on x_{j+1} uses sigma_{j+1}^2 * tau_{j+1} (interval k = j+1 -> 0-based index j)
             // matching Almgren-Chriss V(x) = sum_{j=1}^{N-1} sigma_j^2 * tau_j * x_j^2
             let a_left = alphas[j];
             let a_right = alphas[j + 1];
-            let beta = profile.sigmas[j + 1] * profile.sigmas[j + 1] * profile.taus[j + 1];
+            let beta = profile.sigmas[j] * profile.sigmas[j] * profile.taus[j];
             diag.push(a_left + a_right + lambda * beta);
             lower.push(if j == 0 { 0.0 } else { -a_left });
             upper.push(if j + 1 == m { 0.0 } else { -a_right });
@@ -664,10 +695,12 @@ pub fn solve_time_varying_almgren_chriss(
     }
 
     let mut variance = 0.0;
-    for j in 1..n {
-        let sig = profile.sigmas[j];
-        let tau = profile.taus[j];
-        variance += sig * sig * tau * holdings[j] * holdings[j];
+    for ((&x, &sig), &tau) in holdings[1..n]
+        .iter()
+        .zip(&profile.sigmas)
+        .zip(&profile.taus)
+    {
+        variance += sig * sig * tau * x * x;
     }
 
     let permanent_cost = 0.5 * profile.gamma * x0 * x0;
@@ -681,6 +714,9 @@ pub fn solve_time_varying_almgren_chriss(
     let avg_eta: f64 = profile.etas.iter().sum::<f64>() / (n as f64);
     let kappa_tilde = (lambda * avg_sigma2 / avg_eta).sqrt();
 
+    if !utility.is_finite() || !variance.is_finite() {
+        return Err(TcaError::NumericalError("AC trajectory overflow".into()));
+    }
     Ok(AlmgrenChrissTrajectory {
         lambda,
         kappa_tilde,

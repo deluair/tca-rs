@@ -50,7 +50,15 @@ pub fn square_root_impact(
     adv: f64,
     daily_vol: f64,
 ) -> Result<ImpactBreakdown, TcaError> {
-    if order_qty <= 0.0 || adv <= 0.0 || daily_vol < 0.0 || params.y_coeff < 0.0 || params.delta <= 0.0 {
+    if ![order_qty, adv, daily_vol, params.y_coeff, params.delta]
+        .iter()
+        .all(|v| v.is_finite())
+        || order_qty <= 0.0
+        || adv <= 0.0
+        || daily_vol < 0.0
+        || params.y_coeff < 0.0
+        || params.delta <= 0.0
+    {
         return Err(TcaError::InvalidInput(
             "order_qty, adv, delta must be > 0 and daily_vol, y_coeff >= 0".into(),
         ));
@@ -62,6 +70,11 @@ pub fn square_root_impact(
     }
     let size_ratio = order_qty / adv;
     let total_bps = params.y_coeff * daily_vol * size_ratio.powf(params.delta) * 10_000.0;
+    if !total_bps.is_finite() || !size_ratio.is_finite() {
+        return Err(TcaError::NumericalError(
+            "square root impact overflow".into(),
+        ));
+    }
     let permanent_bps = total_bps * params.permanent_fraction;
     let temporary_bps = total_bps - permanent_bps;
     Ok(ImpactBreakdown {
@@ -77,14 +90,14 @@ pub fn square_root_impact(
 ///
 /// Formulas:
 /// - Instantaneous impact (bps):
-///     `I* = a1 * (Q / ADV)^a2 * sigma^a3`
+///   `I* = a1 * (Q / ADV)^a2 * sigma^a3`
 ///   where `sigma` is annualized or daily volatility (matching the calibration convention;
 ///   throughout `tca-core` we use daily return volatility in decimal, e.g. `0.02`, unless
 ///   calibrated otherwise).
 /// - Market Impact decomposition given Percentage of Volume `POV in (0, 1]`:
-///     `MI_perm = (1 - b1) * I*`
-///     `MI_temp = b1 * I* * POV^a4`
-///     `MI_total = MI_temp + MI_perm = I* * (b1 * POV^a4 + (1 - b1))`
+///   `MI_perm = (1 - b1) * I*`
+///   `MI_temp = b1 * I* * POV^a4`
+///   `MI_total = MI_temp + MI_perm = I* * (b1 * POV^a4 + (1 - b1))`
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KissellIStarParams {
     /// Scale coefficient `a1 > 0` (in bps units matching volatility convention).
@@ -124,7 +137,9 @@ impl KissellIStarParams {
             return Err(TcaError::InvalidInput("a3 must be finite and > 0".into()));
         }
         if !self.b1.is_finite() || !(0.0..=1.0).contains(&self.b1) {
-            return Err(TcaError::InvalidInput("b1 must be finite and in [0, 1]".into()));
+            return Err(TcaError::InvalidInput(
+                "b1 must be finite and in [0, 1]".into(),
+            ));
         }
         if !self.a4.is_finite() || self.a4 <= 0.0 {
             return Err(TcaError::InvalidInput("a4 must be finite and > 0".into()));
@@ -142,15 +157,24 @@ pub fn kissell_istar_impact(
 ) -> Result<ImpactBreakdown, TcaError> {
     params.validate()?;
     if !size_adv.is_finite() || size_adv <= 0.0 {
-        return Err(TcaError::InvalidInput("size_adv must be finite and > 0".into()));
+        return Err(TcaError::InvalidInput(
+            "size_adv must be finite and > 0".into(),
+        ));
     }
     if !volatility.is_finite() || volatility <= 0.0 {
-        return Err(TcaError::InvalidInput("volatility must be finite and > 0".into()));
+        return Err(TcaError::InvalidInput(
+            "volatility must be finite and > 0".into(),
+        ));
     }
     if !pov.is_finite() || pov <= 0.0 || pov > 1.0 {
-        return Err(TcaError::InvalidInput("pov must be finite and in (0, 1]".into()));
+        return Err(TcaError::InvalidInput(
+            "pov must be finite and in (0, 1]".into(),
+        ));
     }
     let i_star = params.a1 * size_adv.powf(params.a2) * volatility.powf(params.a3);
+    if !i_star.is_finite() {
+        return Err(TcaError::NumericalError("I-star overflow".into()));
+    }
     let permanent_bps = (1.0 - params.b1) * i_star;
     let temporary_bps = params.b1 * i_star * pov.powf(params.a4);
     Ok(ImpactBreakdown {
@@ -187,52 +211,44 @@ pub struct CalibrationResult<P> {
     pub r_squared: f64,
 }
 
-/// Solves a small dense linear system `A x = b` (`m x m`) via Gaussian elimination with partial pivoting.
-fn solve_linear_system(a: &mut [f64], b: &mut [f64], m: usize) -> Result<Vec<f64>, TcaError> {
-    for col in 0..m {
-        let mut pivot_row = col;
-        let mut max_val = a[col * m + col].abs();
-        for row in (col + 1)..m {
-            let v = a[row * m + col].abs();
-            if v > max_val {
-                max_val = v;
-                pivot_row = row;
-            }
-        }
-        if max_val < 1e-18 || !max_val.is_finite() {
-            return Err(TcaError::NumericalError("singular Jacobian normal matrix".into()));
-        }
-        if pivot_row != col {
-            for k in col..m {
-                a.swap(col * m + k, pivot_row * m + k);
-            }
-            b.swap(col, pivot_row);
-        }
-        let diag = a[col * m + col];
-        for row in (col + 1)..m {
-            let factor = a[row * m + col] / diag;
-            if factor == 0.0 {
-                continue;
-            }
-            for k in col..m {
-                a[row * m + k] -= factor * a[col * m + k];
-            }
-            b[row] -= factor * b[col];
-        }
-    }
+use nalgebra::{DMatrix, DVector};
 
-    let mut x = vec![0.0_f64; m];
-    for row in (0..m).rev() {
-        let mut sum = b[row];
-        for k in (row + 1)..m {
-            sum -= a[row * m + k] * x[k];
+// Factor the undamped, column-scaled Jacobian once per iteration. A positive
+// damping parameter must never conceal unidentified coefficients.
+fn lm_direction<const P: usize>(
+    mut j: DMatrix<f64>,
+    residual: &DVector<f64>,
+) -> Result<(f64, impl Fn(f64) -> [f64; P]), TcaError> {
+    let mut scale = [0.0; P];
+    let mut grad = 0.0_f64;
+    for (k, mut col) in j.column_iter_mut().enumerate() {
+        scale[k] = col.norm();
+        if !scale[k].is_finite() || scale[k] == 0.0 {
+            return Err(TcaError::NumericalError("invalid Jacobian column".into()));
         }
-        x[row] = sum / a[row * m + row];
-        if !x[row].is_finite() {
-            return Err(TcaError::NumericalError("non-finite solution in LM step".into()));
-        }
+        grad = grad.max(col.dot(residual).abs());
+        col /= scale[k];
     }
-    Ok(x)
+    let tol = f64::EPSILON * j.nrows() as f64;
+    let svd = j
+        .try_svd(true, true, f64::EPSILON, 1000)
+        .ok_or_else(|| TcaError::NumericalError("SVD failed".into()))?;
+    let d = svd.singular_values;
+    if d[P - 1] <= tol * d[0] {
+        return Err(TcaError::NumericalError(
+            "rank deficient calibration Jacobian".into(),
+        ));
+    }
+    let ut_r = svd.u.unwrap().tr_mul(residual);
+    let vt = svd.v_t.unwrap();
+    Ok((grad, move |mu: f64| {
+        std::array::from_fn(|k| {
+            -(0..P)
+                .map(|i| vt[(i, k)] * d[i] * ut_r[i] / (d[i] * d[i] + mu))
+                .sum::<f64>()
+                / scale[k]
+        })
+    }))
 }
 
 /// Calibrates Kissell-Glantz I-Star parameters `(a1, a2, a3, b1, a4)` from historical execution
@@ -313,17 +329,24 @@ pub fn calibrate_kissell_istar(
         sse
     };
 
+    if max_iter == 0 || !tol.is_finite() || tol <= 0.0 {
+        return Err(TcaError::InvalidInput(
+            "invalid iteration limit or tolerance".into(),
+        ));
+    }
     let mut damping = 1e-3_f64;
     let mut current_sse = eval_sse(&u);
+    if !current_sse.is_finite() {
+        return Err(TcaError::NumericalError("nonfinite initial loss".into()));
+    }
     let mut converged = false;
     let mut iter_done = 0usize;
 
     for iter in 0..max_iter {
         iter_done = iter + 1;
         let p = decode(&u);
-        let mut jtj = [0.0_f64; 25];
-        let mut jtr = [0.0_f64; 5];
-
+        let mut j = DMatrix::zeros(n, 5);
+        let mut residual = DVector::zeros(n);
         for i in 0..n {
             let istar = p.a1 * (p.a2 * ln_q[i] + p.a3 * ln_s[i]).exp();
             let pov_pow = (p.a4 * ln_p[i]).exp();
@@ -345,16 +368,12 @@ pub fn calibrate_kissell_istar(
                 istar * p.b1 * pov_pow * p.a4 * ln_p[i],
             ];
 
-            for r_idx in 0..5 {
-                jtr[r_idx] += jac[r_idx] * r;
-                for c_idx in 0..5 {
-                    jtj[r_idx * 5 + c_idx] += jac[r_idx] * jac[c_idx];
-                }
+            residual[i] = r;
+            for k in 0..5 {
+                j[(i, k)] = jac[k];
             }
         }
-
-        // Check gradient infinity norm
-        let grad_inf = jtr.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let (grad_inf, direction) = lm_direction::<5>(j, &residual)?;
         if grad_inf < tol {
             converged = true;
             break;
@@ -363,13 +382,8 @@ pub fn calibrate_kissell_istar(
         // Damped LM step search
         let mut accepted = false;
         for _ in 0..12 {
-            let mut a_mat = jtj;
-            let mut rhs = [-jtr[0], -jtr[1], -jtr[2], -jtr[3], -jtr[4]];
-            for k in 0..5 {
-                let diag_scale = a_mat[k * 5 + k].max(1e-8);
-                a_mat[k * 5 + k] += damping * diag_scale;
-            }
-            if let Ok(step) = solve_linear_system(&mut a_mat, &mut rhs, 5) {
+            let step = direction(damping);
+            {
                 let mut u_cand = u;
                 let mut step_norm2 = 0.0;
                 for k in 0..5 {
@@ -403,18 +417,18 @@ pub fn calibrate_kissell_istar(
     let mut sae = 0.0;
     for i in 0..n {
         let istar = final_params.a1 * (final_params.a2 * ln_q[i] + final_params.a3 * ln_s[i]).exp();
-        let pred = istar * (final_params.b1 * (final_params.a4 * ln_p[i]).exp() + (1.0 - final_params.b1));
+        let pred =
+            istar * (final_params.b1 * (final_params.a4 * ln_p[i]).exp() + (1.0 - final_params.b1));
         sae += (pred - y[i]).abs();
         let dy = y[i] - y_mean;
         sst += dy * dy;
     }
     let rmse_bps = (current_sse / (n as f64)).sqrt();
     let mae_bps = sae / (n as f64);
-    let r_squared = if sst > 1e-15 {
-        1.0 - current_sse / sst
-    } else {
-        1.0
-    };
+    if sst == 0.0 {
+        return Err(TcaError::InvalidInput("constant response".into()));
+    }
+    let r_squared = 1.0 - current_sse / sst;
 
     Ok(CalibrationResult {
         params: final_params,
@@ -431,8 +445,7 @@ pub fn calibrate_kissell_istar(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DecayKernel {
     /// Power-law transient decay `K(tau) = (1 + tau / tau_0)^(-gamma)` with `tau_0 > 0, gamma > 0`.
-    /// Under power-law impact `f(v) = kappa * v^delta`, Gatheral's no-dynamic-arbitrage condition
-    /// requires `delta + gamma >= 1` (e.g. `delta = 0.5, gamma = 0.5` gives the exact square-root law).
+    /// The shift keeps the instantaneous value finite.
     PowerLaw { tau_0: f64, gamma: f64 },
     /// Exponential (Obizhaeva-Wang) transient decay `K(tau) = exp(-rho * tau)` with `rho > 0`.
     Exponential { rho: f64 },
@@ -478,11 +491,12 @@ impl DecayKernel {
         match *self {
             DecayKernel::PowerLaw { tau_0, gamma } => {
                 let ratio = u / tau_0;
-                if (gamma - 1.0).abs() < 1e-8 {
-                    tau_0 * ratio.ln_1p()
+                let p = 1.0 - gamma;
+                let log = ratio.ln_1p();
+                if p == 0.0 {
+                    tau_0 * log
                 } else {
-                    let p = 1.0 - gamma;
-                    (tau_0 / p) * ((1.0 + ratio).powf(p) - 1.0)
+                    tau_0 * ((p * log).exp_m1() / p)
                 }
             }
             DecayKernel::Exponential { rho } => -((-rho * u).exp_m1()) / rho,
@@ -498,15 +512,35 @@ impl DecayKernel {
         match *self {
             DecayKernel::PowerLaw { tau_0, gamma } => {
                 let ratio = u / tau_0;
-                if (gamma - 1.0).abs() < 1e-8 {
-                    tau_0 * ((u + tau_0) * ratio.ln_1p() - u)
-                } else if (gamma - 2.0).abs() < 1e-8 {
-                    tau_0 * (u - tau_0 * ratio.ln_1p())
-                } else {
-                    let p1 = 1.0 - gamma;
-                    let p2 = 2.0 - gamma;
-                    (tau_0 / p1) * ((tau_0 / p2) * ((1.0 + ratio).powf(p2) - 1.0) - u)
+                let r = ratio;
+                if r * (gamma + 3.0) < 1e-3 {
+                    return u
+                        * u
+                        * (0.5
+                            - gamma
+                                * r
+                                * (1.0 / 6.0
+                                    - (gamma + 1.0)
+                                        * r
+                                        * (1.0 / 24.0 - (gamma + 2.0) * r / 120.0)));
                 }
+                let p = 1.0 - gamma;
+                let q = 2.0 - gamma;
+                let log = r.ln_1p();
+                let a = |x: f64| {
+                    if x == 0.0 {
+                        log
+                    } else {
+                        (x * log).exp_m1() / x
+                    }
+                };
+                tau_0
+                    * tau_0
+                    * if p.abs() < 0.5 {
+                        ((1.0 + r) * a(p) - r) / q
+                    } else {
+                        (a(q) - r) / p
+                    }
             }
             DecayKernel::Exponential { rho } => {
                 let x = rho * u;
@@ -539,10 +573,14 @@ pub struct GatheralModel {
 impl GatheralModel {
     pub fn validate(&self) -> Result<(), TcaError> {
         if !self.kappa.is_finite() || self.kappa <= 0.0 {
-            return Err(TcaError::InvalidInput("kappa must be finite and > 0".into()));
+            return Err(TcaError::InvalidInput(
+                "kappa must be finite and > 0".into(),
+            ));
         }
         if !self.delta.is_finite() || self.delta <= 0.0 || self.delta > 1.0 {
-            return Err(TcaError::InvalidInput("delta must be finite and in (0, 1]".into()));
+            return Err(TcaError::InvalidInput(
+                "delta must be finite and in (0, 1]".into(),
+            ));
         }
         if !self.permanent_weight.is_finite() || !(0.0..=1.0).contains(&self.permanent_weight) {
             return Err(TcaError::InvalidInput(
@@ -568,15 +606,23 @@ impl GatheralModel {
         self.permanent_weight + (1.0 - self.permanent_weight) * self.kernel.eval(tau)
     }
 
-    /// Checks Gatheral (2010) No-Dynamic-Arbitrage (NDA) admissibility:
+    /// Exponent screen only. The shifted kernel is bounded at zero, so passing
+    /// the unshifted power-law bound does not establish absence of manipulation.
     /// - For PowerLaw kernel `(1 + tau/tau_0)^(-gamma)` with `f(v) ~ v^delta`: requires `delta + gamma >= 1`.
     /// - For Exponential kernel `exp(-rho * tau)`: exact NDA holds for linear impact `delta == 1.0`
     ///   (concave `delta < 1` with exponential decay admits round-trip price manipulation per Gatheral 2010).
-    pub fn satisfies_no_dynamic_arbitrage(&self) -> bool {
+    pub fn passes_exponent_screen(&self) -> bool {
         match self.kernel {
             DecayKernel::PowerLaw { gamma, .. } => self.delta + gamma >= 1.0 - 1e-12,
             DecayKernel::Exponential { .. } => (self.delta - 1.0).abs() <= 1e-9,
         }
+    }
+
+    /// Both supported kernels have a finite positive instantaneous value.
+    /// For concave impact a sufficiently short, slow buy and faster sell of
+    /// equal quantity has negative cost in the constant-kernel limit.
+    pub fn satisfies_no_dynamic_arbitrage(&self) -> bool {
+        self.validate().is_ok() && self.delta == 1.0
     }
 }
 
@@ -597,7 +643,7 @@ pub struct GatheralSimulation {
     pub peak_impact: f64,
     /// Terminal price impact at `t_N`.
     pub terminal_impact: f64,
-    /// Whether the model satisfies Gatheral's No-Dynamic-Arbitrage criterion.
+    /// No-dynamic-arbitrage status for the supported bounded kernels.
     pub no_dynamic_arbitrage: bool,
 }
 
@@ -641,14 +687,30 @@ pub fn simulate_gatheral_schedule(
     // Detect uniform interval spacing to precompute O(N) kernel antiderivative tables
     // instead of O(N^2) transcendental evaluations, preserving exact mathematical equivalence.
     let dt0 = taus[0];
-    let is_uniform = taus.iter().all(|&dt| (dt - dt0).abs() <= 1e-12 * dt0.max(1.0));
+    let is_uniform = taus.iter().all(|&dt| dt == dt0);
 
     let mut impact_path = vec![0.0_f64; n + 1];
     let mut peak_impact = 0.0_f64;
     let mut perm_cost = 0.0;
     let mut trans_cost = 0.0;
 
-    if is_uniform {
+    if let DecayKernel::Exponential { rho } = model.kernel {
+        let (mut permanent, mut transient) = (0.0, 0.0);
+        for k in 0..n {
+            let dt = taus[k];
+            let f = f_rates[k];
+            let area = model.kernel.integral_1(dt);
+            perm_cost += c_perm * trades[k] * (permanent + 0.5 * f * dt);
+            trans_cost += c_trans * rates[k] * (transient * area + f * model.kernel.integral_2(dt));
+            permanent += f * dt;
+            transient = transient * (-rho * dt).exp() + f * area;
+            let impact = c_perm * permanent + c_trans * transient;
+            impact_path[k + 1] = impact;
+            if impact.abs() > peak_impact.abs() {
+                peak_impact = impact;
+            }
+        }
+    } else if is_uniform {
         let mut f1 = Vec::with_capacity(n + 1);
         let mut h2 = Vec::with_capacity(n + 1);
         for d in 0..=n {
@@ -742,6 +804,9 @@ pub fn simulate_gatheral_schedule(
         }
     }
 
+    if !(perm_cost + trans_cost).is_finite() || !impact_path.iter().all(|v| v.is_finite()) {
+        return Err(TcaError::NumericalError("impact overflow".into()));
+    }
     Ok(GatheralSimulation {
         times,
         terminal_impact: impact_path[n],
@@ -774,7 +839,7 @@ pub fn gatheral_post_trade_reversion(
     let mut t_acc = 0.0;
     times.push(0.0);
     for k in 0..n {
-        if taus[k] <= 0.0 {
+        if !taus[k].is_finite() || !trades[k].is_finite() || taus[k] <= 0.0 {
             return Err(TcaError::InvalidInput("taus must be > 0".into()));
         }
         f_rates.push(model.instantaneous_impact(trades[k] / taus[k]));
@@ -798,6 +863,9 @@ pub fn gatheral_post_trade_reversion(
             let trans_int = model.kernel.integral_1(t_eval - times[k])
                 - model.kernel.integral_1(t_eval - times[k + 1]);
             imp += f_rates[k] * (c_perm * taus[k] + c_trans * trans_int);
+        }
+        if !imp.is_finite() {
+            return Err(TcaError::NumericalError("reversion overflow".into()));
         }
         curve.push(imp);
     }
@@ -837,6 +905,9 @@ pub fn separate_temp_perm_impact(
         }
     }
 
+    if offsets_s.windows(2).any(|w| w[1] < w[0]) {
+        return Err(TcaError::InvalidInput("offsets must be sorted".into()));
+    }
     // Sensible data-driven initialization
     let i_start = observed_impact_bps[0];
     let i_end = observed_impact_bps[n - 1];
@@ -869,17 +940,24 @@ pub fn separate_temp_perm_impact(
         sse
     };
 
+    if max_iter == 0 || !tol.is_finite() || tol <= 0.0 {
+        return Err(TcaError::InvalidInput(
+            "invalid iteration limit or tolerance".into(),
+        ));
+    }
     let mut damping = 1e-3_f64;
     let mut current_sse = eval_sse(&u);
+    if !current_sse.is_finite() {
+        return Err(TcaError::NumericalError("nonfinite initial loss".into()));
+    }
     let mut converged = false;
     let mut iter_done = 0usize;
 
     for iter in 0..max_iter {
         iter_done = iter + 1;
         let p = decode(&u);
-        let mut jtj = [0.0_f64; 16];
-        let mut jtr = [0.0_f64; 4];
-
+        let mut j = DMatrix::zeros(n, 4);
+        let mut residual = DVector::zeros(n);
         for i in 0..n {
             let t = offsets_s[i];
             let base = 1.0 + t / p.tau_0;
@@ -893,15 +971,12 @@ pub fn separate_temp_perm_impact(
             let d_ln_gamma = -p.temporary_bps * p.gamma * decay * base.ln();
             let jac = [1.0, decay, d_ln_tau0, d_ln_gamma];
 
-            for r_idx in 0..4 {
-                jtr[r_idx] += jac[r_idx] * r;
-                for c_idx in 0..4 {
-                    jtj[r_idx * 4 + c_idx] += jac[r_idx] * jac[c_idx];
-                }
+            residual[i] = r;
+            for k in 0..4 {
+                j[(i, k)] = jac[k];
             }
         }
-
-        let grad_inf = jtr.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let (grad_inf, direction) = lm_direction::<4>(j, &residual)?;
         if grad_inf < tol {
             converged = true;
             break;
@@ -909,12 +984,8 @@ pub fn separate_temp_perm_impact(
 
         let mut accepted = false;
         for _ in 0..12 {
-            let mut a_mat = jtj;
-            let mut rhs = [-jtr[0], -jtr[1], -jtr[2], -jtr[3]];
-            for k in 0..4 {
-                a_mat[k * 4 + k] += damping * a_mat[k * 4 + k].max(1e-8);
-            }
-            if let Ok(step) = solve_linear_system(&mut a_mat, &mut rhs, 4) {
+            let step = direction(damping);
+            {
                 let mut u_cand = u;
                 let mut sn2 = 0.0;
                 for k in 0..4 {
@@ -946,12 +1017,16 @@ pub fn separate_temp_perm_impact(
     let mut sst = 0.0;
     let mut sae = 0.0;
     for i in 0..n {
-        let pred = p.permanent_bps + p.temporary_bps * (1.0 + offsets_s[i] / p.tau_0).powf(-p.gamma);
+        let pred =
+            p.permanent_bps + p.temporary_bps * (1.0 + offsets_s[i] / p.tau_0).powf(-p.gamma);
         sae += (pred - observed_impact_bps[i]).abs();
         let dy = observed_impact_bps[i] - y_mean;
         sst += dy * dy;
     }
 
+    if sst == 0.0 {
+        return Err(TcaError::InvalidInput("constant response".into()));
+    }
     Ok(CalibrationResult {
         params: p,
         iterations: iter_done,
@@ -959,6 +1034,6 @@ pub fn separate_temp_perm_impact(
         sse: current_sse,
         rmse_bps: (current_sse / (n as f64)).sqrt(),
         mae_bps: sae / (n as f64),
-        r_squared: if sst > 1e-15 { 1.0 - current_sse / sst } else { 1.0 },
+        r_squared: 1.0 - current_sse / sst,
     })
 }

@@ -15,6 +15,6 @@ description = "Institutional pre-trade and post-trade Transaction Cost Analysis 
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = false
